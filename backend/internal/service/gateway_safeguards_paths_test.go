@@ -91,7 +91,10 @@ func TestBuildSafeguardsPathsFallBackToGatewayPlatform(t *testing.T) {
 	if got, want := ctx["platform"], claudePlatform(""); got != want {
 		t.Fatalf("platform = %v want %v", got, want)
 	}
-	home := ctx["home_dir"].(string)
+	home, ok := ctx["home_dir"].(string)
+	if !ok {
+		t.Fatal("home_dir 缺失")
+	}
 	if claudePlatform("") != "linux" && !strings.Contains(home, "Users") {
 		t.Fatalf("non-linux gateway produced odd home_dir: %v", home)
 	}
