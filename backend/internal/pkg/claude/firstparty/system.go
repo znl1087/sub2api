@@ -198,6 +198,8 @@ type SystemRewriteOptions struct {
 	TurnIndex    string
 	FirstParty   bool
 	ScopeRefused bool
+	// OmitStatic 表示不发静态段（Fable 5 拒绝扩充段），system 只剩计费头 + 身份 + 原文。
+	OmitStatic bool
 }
 
 // block 是出站 system 块。Control 是原始 JSON，写出时排在 type/text 之后。
@@ -212,23 +214,23 @@ func textBlock(text string) block { return block{Type: "text", Text: text} }
 // MarshalJSON 按真机键序写出：type、text、cache_control。
 func (b block) MarshalJSON() ([]byte, error) {
 	var out bytes.Buffer
-	out.WriteString(`{"type":`)
+	_, _ = out.WriteString(`{"type":`)
 	raw, err := json.Marshal(b.Type)
 	if err != nil {
 		return nil, err
 	}
-	out.Write(raw)
-	out.WriteString(`,"text":`)
+	_, _ = out.Write(raw)
+	_, _ = out.WriteString(`,"text":`)
 	raw, err = json.Marshal(b.Text)
 	if err != nil {
 		return nil, err
 	}
-	out.Write(raw)
+	_, _ = out.Write(raw)
 	if len(b.Control) > 0 {
-		out.WriteString(`,"cache_control":`)
-		out.Write(renderControl(b.Control))
+		_, _ = out.WriteString(`,"cache_control":`)
+		_, _ = out.Write(renderControl(b.Control))
 	}
-	out.WriteString(`}`)
+	_, _ = out.WriteString(`}`)
 	return out.Bytes(), nil
 }
 
@@ -256,7 +258,7 @@ func renderControl(raw []byte) []byte {
 	sort.Strings(rest)
 	order = append(order, rest...)
 	var out bytes.Buffer
-	out.WriteByte('{')
+	_ = out.WriteByte('{')
 	first := true
 	for _, key := range order {
 		value, ok := fields[key]
@@ -268,15 +270,15 @@ func renderControl(raw []byte) []byte {
 			continue
 		}
 		if !first {
-			out.WriteByte(',')
+			_ = out.WriteByte(',')
 		}
 		first = false
 		keyRaw, _ := json.Marshal(key)
-		out.Write(keyRaw)
-		out.WriteByte(':')
-		out.Write(raw)
+		_, _ = out.Write(keyRaw)
+		_ = out.WriteByte(':')
+		_, _ = out.Write(raw)
 	}
-	out.WriteByte('}')
+	_ = out.WriteByte('}')
 	return out.Bytes()
 }
 
@@ -394,10 +396,9 @@ func RewriteSystem(body []byte, opts SystemRewriteOptions) []byte {
 			staticText = merged
 		}
 	}
-	systemOut := []block{
-		textBlock(billingText),
-		textBlock(opts.Identity),
-		textBlock(staticText),
+	systemOut := []block{textBlock(billingText), textBlock(opts.Identity)}
+	if !opts.OmitStatic {
+		systemOut = append(systemOut, textBlock(staticText))
 	}
 	if opts.Subagent {
 		// 控制迁到静态块：子代理没有第四块，原文就在 [2]。
@@ -1284,7 +1285,7 @@ func splice(template string, parts []string) (string, bool) {
 				break
 			}
 			if !removed[i] {
-				body.WriteRune(r)
+				_, _ = body.WriteRune(r)
 				copied = true
 			}
 			i += w
@@ -1299,13 +1300,13 @@ func splice(template string, parts []string) (string, bool) {
 			if glued || body.Len() == 0 {
 				before = ""
 			}
-			body.WriteString(before)
-			body.WriteString(ev.text)
-			body.WriteString(after)
+			_, _ = body.WriteString(before)
+			_, _ = body.WriteString(ev.text)
+			_, _ = body.WriteString(after)
 			glued = after != ""
 		default:
 			if !glued && body.Len() > 0 {
-				body.WriteString(ev.text)
+				_, _ = body.WriteString(ev.text)
 			}
 			glued = true
 		}
@@ -1316,7 +1317,7 @@ func splice(template string, parts []string) (string, bool) {
 			break
 		}
 		if !removed[i] {
-			body.WriteRune(r)
+			_, _ = body.WriteRune(r)
 		}
 		i += w
 	}

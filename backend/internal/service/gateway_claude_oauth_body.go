@@ -552,6 +552,7 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	body []byte,
 	systemRaw any,
 	model string,
+	allowHistory bool,
 ) []byte {
 	if account == nil || !account.IsOAuth() || len(body) == 0 {
 		return body
@@ -599,7 +600,7 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	}
 
 	// 第一方信封：与 /v1/messages 主路径同源，放在最后一步。
-	body = s.applyClaudeFirstPartyEnvelope(ctx, c, account, body, model)
+	body = s.applyClaudeFirstPartyEnvelope(ctx, c, account, body, model, allowHistory)
 
 	return body
 }

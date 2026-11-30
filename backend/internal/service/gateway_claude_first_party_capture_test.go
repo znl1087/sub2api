@@ -102,7 +102,7 @@ func runCapture(t *testing.T, head http.Header, body []byte) ([]byte, http.Heade
 	c.Request = req
 
 	svc := &GatewayService{}
-	out := svc.applyClaudeFirstPartyEnvelope(context.Background(), c, captureAccount(t), body, "claude-opus-5-5")
+	out := svc.applyClaudeFirstPartyEnvelope(context.Background(), c, captureAccount(t), body, "claude-opus-5-5", true)
 
 	state := firstPartyStateFrom(c)
 	require.NotNil(t, state, "必须留下信封状态")

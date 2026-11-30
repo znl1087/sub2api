@@ -168,18 +168,18 @@ func BuildAttributionText(body []byte, version, entrypoint, promptID string, sub
 		return b.String()
 	}
 	if subagent {
-		b.WriteString(" ")
-		b.WriteString(SubagentField)
+		_, _ = b.WriteString(" ")
+		_, _ = b.WriteString(SubagentField)
 	}
 	fmt.Fprintf(&b, " cc_prompt_id=%s;", promptID)
 	if !subagent {
 		for _, field := range FirstPartyFields {
-			b.WriteString(" ")
+			_, _ = b.WriteString(" ")
 			if key, _, _ := strings.Cut(field, "="); key == "cc_turn_index" {
 				fmt.Fprintf(&b, "cc_turn_index=%s;", turnIndex)
 				continue
 			}
-			b.WriteString(field)
+			_, _ = b.WriteString(field)
 		}
 	}
 	return b.String()
@@ -432,8 +432,8 @@ func StampFirstParty(body []byte, promptID string, subagent bool, fallbackTurn s
 		entrypoint = DefaultEntrypoint
 	}
 	_, hadCCH := takeField(&fields, "cch")
-	takeField(&fields, "cc_prompt_id")
-	takeField(&fields, "cc_is_subagent")
+	_, _ = takeField(&fields, "cc_prompt_id")
+	_, _ = takeField(&fields, "cc_is_subagent")
 	turns := make([]string, len(FirstPartyFields))
 	hadTurn := make([]bool, len(FirstPartyFields))
 	for i, field := range FirstPartyFields {
@@ -444,15 +444,15 @@ func StampFirstParty(body []byte, promptID string, subagent bool, fallbackTurn s
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s=%s; %s=%s;", headField, version, entrypointField, entrypoint)
 	if hadCCH {
-		b.WriteString(" ")
-		b.WriteString(CCHPlaceholderField)
+		_, _ = b.WriteString(" ")
+		_, _ = b.WriteString(CCHPlaceholderField)
 		if subagent {
-			b.WriteString(" ")
-			b.WriteString(SubagentField)
+			_, _ = b.WriteString(" ")
+			_, _ = b.WriteString(SubagentField)
 		}
 	} else if subagent {
-		b.WriteString(" ")
-		b.WriteString(SubagentField)
+		_, _ = b.WriteString(" ")
+		_, _ = b.WriteString(SubagentField)
 	}
 	fmt.Fprintf(&b, " cc_prompt_id=%s;", promptID)
 	if !subagent {

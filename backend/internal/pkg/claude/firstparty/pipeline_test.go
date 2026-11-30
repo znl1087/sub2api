@@ -107,14 +107,14 @@ func TestFirstPartyWritesTailBreakpointAndDiagnostics(t *testing.T) {
 	out := run(t, inputBody(), testOpts(testEnv(nil)))
 	var doc struct {
 		Messages []struct {
-			Content map[string]any `json:"content"`
+			Content []map[string]any `json:"content"`
 		} `json:"messages"`
 		Diagnostics map[string]any `json:"diagnostics"`
 	}
 	if err := json.Unmarshal(out.Body, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if doc.Messages[0].Content["cache_control"] == nil {
+	if doc.Messages[0].Content[0]["cache_control"] == nil {
 		t.Fatalf("尾部断点必须落在最后一条消息上：%s", out.Body)
 	}
 	if _, ok := doc.Diagnostics["previous_message_id"]; !ok {

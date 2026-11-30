@@ -186,25 +186,25 @@ type CachePlan struct {
 // control 构造该 TTL 档位对应的 `cache_control`。键序 type, ttl?, scope? 与真机一致。
 func (p CachePlan) control(ttl TTL, scope string) []byte {
 	var b strings.Builder
-	b.WriteString(`{"type":"ephemeral"`)
+	_, _ = b.WriteString(`{"type":"ephemeral"`)
 	if wire, ok := ttl.Wire(); ok {
 		fmt.Fprintf(&b, `,"ttl":%q`, wire)
 	}
 	if scope != "" {
 		fmt.Fprintf(&b, `,"scope":%q`, scope)
 	}
-	b.WriteString(`}`)
+	_, _ = b.WriteString(`}`)
 	return []byte(b.String())
 }
 
 // topLevelControl 是顶层 `cache_control`，键序 type, ttl?, evict_on_complete。
 func topLevelControl(ttl TTL) []byte {
 	var b strings.Builder
-	b.WriteString(`{"type":"ephemeral"`)
+	_, _ = b.WriteString(`{"type":"ephemeral"`)
 	if wire, ok := ttl.Wire(); ok {
 		fmt.Fprintf(&b, `,"ttl":%q`, wire)
 	}
-	b.WriteString(`,"evict_on_complete":true}`)
+	_, _ = b.WriteString(`,"evict_on_complete":true}`)
 	return []byte(b.String())
 }
 
@@ -564,12 +564,13 @@ func stampBlock(block gjson.Result, path string, control []byte, out []byte) ([]
 	return next, true
 }
 
+// wrapText 把字符串 content 包成单块 text 数组（真机的数组形态）。
 func wrapText(text string, control []byte) []byte {
 	raw, _ := json.Marshal(text)
-	out := append([]byte(`{"type":"text","text":`), raw...)
+	out := append([]byte(`[{"type":"text","text":`), raw...)
 	out = append(out, `,"cache_control":`...)
 	out = append(out, control...)
-	return append(out, '}')
+	return append(out, '}', ']')
 }
 
 // targetBlock 返回该消息上断点要落的块下标。
@@ -656,12 +657,16 @@ func stampSystem(out []byte, plan *CachePlan, w *window, budget *int) []byte {
 	}
 	n := len(system.Array())
 	targets := make([][2]int, 0, 2)
-	if plan.Subagent {
+	switch {
+	case plan.Subagent:
 		for i := 1; i < n; i++ {
 			targets = append(targets, [2]int{i, 0})
 		}
-	} else {
+	case n >= 4:
 		targets = append(targets, [2]int{3, 0}, [2]int{2, 1})
+	default:
+		// 没有静态段的短形态（Fable）：只盖最后一块。
+		targets = append(targets, [2]int{n - 1, 0})
 	}
 	for _, target := range targets {
 		if *budget == 0 {

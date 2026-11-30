@@ -446,14 +446,14 @@ func TestApplyClaudeCodeOAuthMimicryToBody_HaikuRewritesSystem(t *testing.T) {
 	svc := &GatewayService{cfg: &config.Config{}}
 
 	out := svc.applyClaudeCodeOAuthMimicryToBody(
-		context.Background(), nil, account, body, "Pi project instructions", "claude-haiku-4-5",
+		context.Background(), nil, account, body, "Pi project instructions", "claude-haiku-4-5", true,
 	)
 
+	// 第一方四块形态：原文留在最后一块，不搬进 messages。
 	system := gjson.GetBytes(out, "system").Array()
-	require.Len(t, system, 3)
+	require.GreaterOrEqual(t, len(system), 3)
 	require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
-	require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
-	require.Contains(t, gjson.GetBytes(out, "messages.0.content.0.text").String(), "Pi project instructions")
+	require.Contains(t, system[len(system)-1].Get("text").String(), "Pi project instructions")
 	require.Equal(t, "claude-haiku-4-5-20251001", gjson.GetBytes(out, "model").String())
 }
 
@@ -463,17 +463,21 @@ func TestApplyClaudeCodeOAuthMimicryToBody_FableOmitsRefusedExpansion(t *testing
 	svc := &GatewayService{cfg: &config.Config{}}
 
 	out := svc.applyClaudeCodeOAuthMimicryToBody(
-		context.Background(), nil, account, body, "Project instructions", "claude-fable-5",
+		context.Background(), nil, account, body, "Project instructions", "claude-fable-5", true,
 	)
 
+	// Fable 不带通用扩充段：只有计费头 + 身份 + 原文，且原文不搬进 messages。
 	system := gjson.GetBytes(out, "system").Array()
-	require.Len(t, system, 2)
+	require.Len(t, system, 3)
 	require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
-	require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
+	// 身份句取自账号版本画像（第一方信封），不是旧的全局常量。
+	wantIdentity, _, _ := account.ClaudeVersionProfile().PromptForModel("claude-fable-5")
+	require.Equal(t, wantIdentity, system[1].Get("text").String())
 	require.NotContains(t, string(out), claudeCodeSystemPromptExpansion)
-	require.Contains(t, gjson.GetBytes(out, "messages.0.content.0.text").String(), "Project instructions")
-	require.Equal(t, "Understood. I will follow these instructions.", gjson.GetBytes(out, "messages.1.content.0.text").String())
-	require.Equal(t, "hello", gjson.GetBytes(out, "messages.2.content").String())
+	require.Contains(t, system[2].Get("text").String(), "Project instructions")
+	// 正文原样保留（尾部断点命中时会被包成单块，不命中时仍是字符串）。
+	require.Contains(t, string(out), `"hello"`)
+	require.Equal(t, "user", gjson.GetBytes(out, "messages.0.role").String())
 }
 
 // ============================================================================

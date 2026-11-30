@@ -28,6 +28,8 @@ type Options struct {
 	Identity string
 	// Expansion 是通用扩充段，空则用内置。
 	Expansion string
+	// ExpansionOmitted 表示不要扩充段（Fable 5 会拒），此时 Expansion 被忽略。
+	ExpansionOmitted bool
 	// PromptID 是本轮的 `cc_prompt_id`；空则现生一个。
 	PromptID string
 	// PreviousMessageID 是本会话上一条回复的 id，写进 `diagnostics`。
@@ -110,7 +112,7 @@ func Apply(body []byte, opts Options) (Result, error) {
 	result.PromptID = promptID
 
 	expansion := opts.Expansion
-	if strings.TrimSpace(expansion) == "" {
+	if strings.TrimSpace(expansion) == "" && !opts.ExpansionOmitted {
 		expansion = ExpansionPrompt
 	}
 
@@ -128,6 +130,7 @@ func Apply(body []byte, opts Options) (Result, error) {
 			TurnIndex:    turnIndex,
 			FirstParty:   true,
 			ScopeRefused: opts.ScopeRefused,
+			OmitStatic:   opts.ExpansionOmitted,
 		})
 	}
 	result.SystemRewritten = rewritten

@@ -60,10 +60,13 @@ func TestCountTokensPassthroughSendsOneContentTypeAndVersion(t *testing.T) {
 			req, err := svc.buildCountTokensRequestAnthropicAPIKeyPassthrough(context.Background(), c, account, body, "test-key")
 			require.NoError(t, err)
 
-			require.Equal(t, []string{"content-type"}, headerKeysFold(req.Header, "content-type"))
-			require.Equal(t, []string{tt.wantType}, req.Header["content-type"])
-			require.Equal(t, []string{"anthropic-version"}, headerKeysFold(req.Header, "anthropic-version"))
-			require.Equal(t, []string{tt.wantVersion}, req.Header["anthropic-version"])
+			// 只要求恰好一份，键的形态按 wire 大小写（Content-Type）或全小写都可以。
+			typeKeys := headerKeysFold(req.Header, "content-type")
+			require.Len(t, typeKeys, 1)
+			require.Equal(t, []string{tt.wantType}, req.Header[typeKeys[0]])
+			versionKeys := headerKeysFold(req.Header, "anthropic-version")
+			require.Len(t, versionKeys, 1)
+			require.Equal(t, []string{tt.wantVersion}, req.Header[versionKeys[0]])
 		})
 	}
 }

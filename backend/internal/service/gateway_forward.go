@@ -312,7 +312,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			}
 			// 第一方信封：system 四块形态、缓存形态、cch 重算与顶层 diagnostics。
 			// 放在最后一步，让它的键序与 cch 落在最终字节上。
-			if err := replaceBody(s.applyClaudeFirstPartyEnvelope(ctx, c, account, body, reqModel)); err != nil {
+			if err := replaceBody(s.applyClaudeFirstPartyEnvelope(ctx, c, account, body, reqModel, true)); err != nil {
 				return nil, err
 			}
 		} else if account.IsOAuth() && isClaudeCode {

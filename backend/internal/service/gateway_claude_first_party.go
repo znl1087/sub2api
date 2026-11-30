@@ -83,6 +83,7 @@ func (s *GatewayService) applyClaudeFirstPartyEnvelope(
 	account *Account,
 	body []byte,
 	modelID string,
+	allowHistory bool,
 ) []byte {
 	if account == nil || !account.IsOAuth() || len(body) == 0 || !firstPartyEnvelopeEnabled() {
 		return body
@@ -95,12 +96,16 @@ func (s *GatewayService) applyClaudeFirstPartyEnvelope(
 		Expansion:      prompt,
 		Subagent:       c != nil && c.Request != nil && firstPartySubagentRequest(c.Request.Header),
 		Subscriber:     account.IsOAuth(),
-		AllowHistory:   true,
+		AllowHistory:   allowHistory,
 		DefaultTools:   len(gjson.GetBytes(body, "tools").Array()) >= 14,
 		PermissionAuto: gjson.GetBytes(body, "safeguards").Exists(),
 	}
 	if opts.Version == "" {
 		opts.Version = claude.EffectiveCLIVersion()
+	}
+	// Fable 5 对通用扩充段会 stop_reason=refusal，只用计费头 + 身份 + 原文。
+	if isAnthropicFableModel(modelID) {
+		opts.ExpansionOmitted = true
 	}
 	// system 注入关掉时保留客户端 system 原样，只做 cch / 缓存 / diagnostics。
 	if injectionEnabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx); !injectionEnabled {
