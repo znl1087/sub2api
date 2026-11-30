@@ -179,11 +179,8 @@ func firstPartyClass(subagent bool) string {
 	return "main"
 }
 
-// firstPartyRequestID 返回 `x-client-request-id` 的值：优先客户端自带的，否则用 prompt id。
+// firstPartyRequestID 返回 `x-client-request-id` 的值：与 prompt id 同源（真机每轮一个）。
 func firstPartyRequestID(state *firstPartyState) string {
-	if firstparty.IsMessageID(state.PromptID) {
-		return state.PromptID
-	}
 	return state.PromptID
 }
 

@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // 第一方缓存断点。
@@ -353,9 +352,6 @@ func stripAllControls(body []byte) []byte {
 		arr := gjson.GetBytes(out, key)
 		if !arr.IsArray() {
 			continue
-		}
-		for i := arr.Array(); len(i) > 0; i = i[:0] {
-			break
 		}
 		n := len(arr.Array())
 		for idx := 0; idx < n; idx++ {
@@ -926,16 +922,3 @@ func EnsureTTLOrder(body []byte) []byte {
 	}
 	return body
 }
-
-// controlTTL 读取某块控制上的 TTL 档位（无控制时返回 false）。
-func controlTTL(body []byte, path string) (TTL, bool) {
-	if !gjson.GetBytes(body, path+".cache_control").Exists() {
-		return TTLShort5m, false
-	}
-	if gjson.GetBytes(body, path+".cache_control.ttl").String() == OneHourTTL {
-		return TTLLong1h, true
-	}
-	return TTLShort5m, true
-}
-
-var _ = sjson.SetBytes

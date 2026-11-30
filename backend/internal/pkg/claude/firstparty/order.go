@@ -1,9 +1,6 @@
 package firstparty
 
-import (
-	"fmt"
-	"strings"
-)
+import "fmt"
 
 // 请求体顶层键序。
 //
@@ -259,9 +256,4 @@ func pushJSONString(out []byte, s string) []byte {
 		}
 	}
 	return append(out, '"')
-}
-
-// HasKey 报告顶层是否有该键（粗判，用于门控）。
-func HasKey(body []byte, key string) bool {
-	return strings.Contains(string(body), `"`+key+`":`)
 }
