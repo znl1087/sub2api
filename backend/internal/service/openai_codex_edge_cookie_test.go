@@ -146,7 +146,7 @@ func TestCodexWireCompression_NoPlainBodyUpstream(t *testing.T) {
 	// GetBody 必须可重复读，供重试复用同一份压缩体。
 	again, err := req.GetBody()
 	require.NoError(t, err)
-	defer again.Close()
+	defer func() { _ = again.Close() }()
 	raw, err := io.ReadAll(again)
 	require.NoError(t, err)
 	require.Equal(t, req.ContentLength, int64(len(raw)))

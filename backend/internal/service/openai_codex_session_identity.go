@@ -369,10 +369,6 @@ func canonicalizeCodexBodyKeyOrder(body []byte) ([]byte, bool, error) {
 		return body, false, nil
 	}
 
-	type kv struct {
-		key string
-		val json.RawMessage
-	}
 	order := make([]string, 0, len(codexBodyKeyOrder))
 	values := make(map[string]json.RawMessage, len(codexBodyKeyOrder))
 	for dec.More() {
@@ -411,20 +407,20 @@ func canonicalizeCodexBodyKeyOrder(body []byte) ([]byte, bool, error) {
 	}
 
 	var buf bytes.Buffer
-	buf.WriteByte('{')
+	_ = buf.WriteByte('{')
 	for i, key := range wanted {
 		if i > 0 {
-			buf.WriteByte(',')
+			_ = buf.WriteByte(',')
 		}
 		keyJSON, err := json.Marshal(key)
 		if err != nil {
 			return body, false, err
 		}
-		buf.Write(keyJSON)
-		buf.WriteByte(':')
-		buf.Write(values[key])
+		_, _ = buf.Write(keyJSON)
+		_ = buf.WriteByte(':')
+		_, _ = buf.Write(values[key])
 	}
-	buf.WriteByte('}')
+	_ = buf.WriteByte('}')
 	return buf.Bytes(), true, nil
 }
 

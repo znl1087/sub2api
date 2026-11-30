@@ -424,17 +424,17 @@ func reorderClaudeBodyKeys(body []byte) []byte {
 	ordered = append(ordered, rest...)
 
 	var buf bytes.Buffer
-	buf.WriteByte('{')
+	_ = buf.WriteByte('{')
 	for i, k := range ordered {
 		if i > 0 {
-			buf.WriteByte(',')
+			_ = buf.WriteByte(',')
 		}
 		kb, _ := json.Marshal(k)
-		buf.Write(kb)
-		buf.WriteByte(':')
-		buf.Write(src[k])
+		_, _ = buf.Write(kb)
+		_ = buf.WriteByte(':')
+		_, _ = buf.Write(src[k])
 	}
-	buf.WriteByte('}')
+	_ = buf.WriteByte('}')
 	return buf.Bytes()
 }
 

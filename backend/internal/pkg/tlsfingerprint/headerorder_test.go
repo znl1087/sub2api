@@ -123,7 +123,9 @@ func TestHeaderOrderConnAssemblesSplitHeader(t *testing.T) {
 func TestHeaderOrderConnBodyWithBlankLinePassesThrough(t *testing.T) {
 	inner := &blockingConn{}
 	conn := WrapHeaderOrderConn(inner)
-	conn.Write([]byte("POST / HTTP/1.1\r\nHost: h\r\n\r\n"))
+	if _, err := conn.Write([]byte("POST / HTTP/1.1\r\nHost: h\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
 	body := "line1\r\n\r\nline2"
 	if n, err := conn.Write([]byte(body)); err != nil || n != len(body) {
 		t.Fatalf("body write: n=%d err=%v", n, err)

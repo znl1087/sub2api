@@ -33,20 +33,20 @@ func bodyWithSystem(t *testing.T, blocks ...string) []byte {
 
 func jsonString(s string) string {
 	var buf bytes.Buffer
-	buf.WriteByte('"')
+	_ = buf.WriteByte('"')
 	for _, r := range s {
 		switch r {
 		case '"':
-			buf.WriteString(`\"`)
+			_, _ = buf.WriteString(`\"`)
 		case '\\':
-			buf.WriteString(`\\`)
+			_, _ = buf.WriteString(`\\`)
 		case '\n':
-			buf.WriteString(`\n`)
+			_, _ = buf.WriteString(`\n`)
 		default:
-			buf.WriteRune(r)
+			_, _ = buf.WriteRune(r)
 		}
 	}
-	buf.WriteByte('"')
+	_ = buf.WriteByte('"')
 	return buf.String()
 }
 
