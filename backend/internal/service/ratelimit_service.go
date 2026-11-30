@@ -1892,22 +1892,6 @@ func isAnthropicWindowExceeded(headers http.Header, window string) bool {
 	return false
 }
 
-// pickSooner returns whichever of the two time pointers is earlier.
-// If only one is non-nil, it is returned. If both are nil, returns nil.
-func pickSooner(a, b *time.Time) *time.Time {
-	switch {
-	case a != nil && b != nil:
-		if a.Before(*b) {
-			return a
-		}
-		return b
-	case a != nil:
-		return a
-	default:
-		return b
-	}
-}
-
 func (s *RateLimitService) persistOpenAICodexSnapshot(ctx context.Context, account *Account, headers http.Header) {
 	if s == nil || s.accountRepo == nil || account == nil || headers == nil {
 		return

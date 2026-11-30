@@ -34,7 +34,7 @@ func (s *GatewayService) FetchPinnedAnthropicModelsList(ctx context.Context, gro
 
 func (s *GatewayService) fetchAnthropicModelsList(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
 	if s.httpUpstream == nil {
-		return nil, errors.New("Anthropic model catalog HTTP client is not configured")
+		return nil, errors.New("anthropic model catalog HTTP client is not configured")
 	}
 	req, err := buildAnthropicUpstreamModelsRequest(ctx, account, s.claudeTokenProvider, s.cfg)
 	if err != nil {

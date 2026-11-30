@@ -81,7 +81,7 @@ func (h *GatewayHandler) nativeGeminiCatalogIDs(c *gin.Context) ([]string, error
 func (h *GatewayHandler) resolveNativeGeminiModelCatalog(c *gin.Context, forAdmission bool) (*gemini.ModelsListResponse, *service.UpstreamHTTPResult, int, error) {
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
 	if !ok || apiKey == nil {
-		return nil, nil, http.StatusUnauthorized, errors.New("Invalid API key")
+		return nil, nil, http.StatusUnauthorized, errors.New("invalid API key")
 	}
 	// 检查平台：优先使用强制平台（/antigravity 路由），否则要求 gemini 分组（composite 分组允许路由到 antigravity）
 	forcePlatform, hasForcePlatform := middleware.GetForcePlatformFromContext(c)
@@ -151,7 +151,7 @@ func (h *GatewayHandler) resolveNativeGeminiModelCatalog(c *gin.Context, forAdmi
 		if !forAdmission {
 			markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 		}
-		return nil, nil, http.StatusServiceUnavailable, fmt.Errorf("No available Gemini accounts: %w", err)
+		return nil, nil, http.StatusServiceUnavailable, fmt.Errorf("no available Gemini accounts: %w", err)
 	}
 
 	fetch := h.geminiCompatService.ForwardListModels

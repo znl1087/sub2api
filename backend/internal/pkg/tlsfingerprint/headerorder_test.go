@@ -43,12 +43,11 @@ func shuffleAndLower(block []byte) []byte {
 		hs = append(hs, lowered)
 	}
 	// 反序 + 交错，确保与目标顺序不同
-	out := bytes.Join(hs, []byte("\r\n"))
 	reversed := make([][]byte, 0, len(hs))
 	for i := len(hs) - 1; i >= 0; i-- {
 		reversed = append(reversed, hs[i])
 	}
-	out = bytes.Join(reversed, []byte("\r\n"))
+	out := bytes.Join(reversed, []byte("\r\n"))
 	return append(append(append([]byte{}, head...), "\r\n"...), append(out, "\r\n\r\n"...)...)
 }
 

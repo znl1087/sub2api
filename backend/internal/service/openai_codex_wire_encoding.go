@@ -93,7 +93,7 @@ func applyCodexWireCompression(req *http.Request) error {
 	} else {
 		plain = req.Body
 	}
-	defer plain.Close()
+	defer func() { _ = plain.Close() }()
 
 	var buf bytes.Buffer
 	if _, err := buf.ReadFrom(plain); err != nil {

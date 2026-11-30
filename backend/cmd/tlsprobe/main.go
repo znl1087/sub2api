@@ -44,7 +44,7 @@ func capture(target string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	type result struct {
 		b   []byte
@@ -57,7 +57,7 @@ func capture(target string) ([]byte, error) {
 			ch <- result{err: err}
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		hdr := make([]byte, 5)
 		if _, err := io.ReadFull(conn, hdr); err != nil {

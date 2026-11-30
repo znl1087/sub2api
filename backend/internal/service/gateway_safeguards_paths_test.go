@@ -17,7 +17,11 @@ func decodeSafeguardsCtx(t *testing.T, clientOS string) map[string]any {
 	if err := json.Unmarshal(raw, &blocks); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	return blocks[0]["classifier_context"].(map[string]any)
+	ctx, ok := blocks[0]["classifier_context"].(map[string]any)
+	if !ok {
+		t.Fatal("classifier_context 缺失")
+	}
+	return ctx
 }
 
 // Windows 客户端的路径必须渲染成 Windows/Git-Bash 形态，否则与 platform 自相矛盾。
@@ -29,7 +33,10 @@ func TestBuildSafeguardsPathsFollowWindowsClient(t *testing.T) {
 	if got := ctx["user_identity"]; got != "neil" {
 		t.Fatalf("user_identity = %v", got)
 	}
-	cwd := ctx["live_cwd"].(string)
+	cwd, ok := ctx["live_cwd"].(string)
+	if !ok {
+		t.Fatal("live_cwd 缺失")
+	}
 	if want := "/c/Users/neil/"; len(cwd) <= len(want) || cwd[:len(want)] != want {
 		t.Fatalf("live_cwd not under client home: %s", cwd)
 	}
