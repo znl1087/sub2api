@@ -60,7 +60,8 @@ func captureRequest(t *testing.T, name string) (http.Header, []byte) {
 	require.NoError(t, err)
 
 	head := http.Header{}
-	lines := strings.Split(string(headRaw), "\r\n")
+	// 换行形态随检出平台变化（CRLF / LF 都认）。
+	lines := strings.Split(strings.ReplaceAll(string(headRaw), "\r\n", "\n"), "\n")
 	for _, line := range lines[1:] {
 		key, value, ok := strings.Cut(line, ": ")
 		if !ok {
