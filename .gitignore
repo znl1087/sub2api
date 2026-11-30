@@ -148,6 +148,7 @@ docs/*
 !docs/channel-monitor-v2-safe-defaults.md
 !docs/codex-credits.md
 !docs/claude-responses-history-cache.md
+!docs/claude-first-party-envelope.md
 !docs/legal/
 !docs/legal/*.md
 !docs/screenshots/
