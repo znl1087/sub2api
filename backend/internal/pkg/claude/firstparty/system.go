@@ -686,11 +686,6 @@ func allASCIIDigits(s string) bool {
 func standalone(text string, from, to int, allowSoft bool) bool {
 	before, _, hasBefore := prevRune(text, from)
 	after, _, hasAfter := nextRune(text, to)
-	firstOf := rune(0)
-	if hasBefore == false {
-		firstOf = 0
-	}
-	_ = firstOf
 	left := !hasBefore || !isAlnum(before)
 	if !left {
 		if r, _, ok := nextRune(text, from); ok && !isAlnum(r) {
@@ -1067,13 +1062,13 @@ func splice(template string, parts []string) (string, bool) {
 	style := newlineStyle(template)
 	blank := sepBlank(template)
 	seam := func(lines, spaces int) string {
-		switch {
-		case lines == 0:
+		switch lines {
+		case 0:
 			if spaces < 1 {
 				spaces = 1
 			}
 			return strings.Repeat(" ", spaces)
-		case lines == 1:
+		case 1:
 			return style
 		default:
 			return blank

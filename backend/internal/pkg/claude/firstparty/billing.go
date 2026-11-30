@@ -272,7 +272,10 @@ func ParseAttribution(text string) (version, fp string, ok bool) {
 func isHex(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+		digit := c >= '0' && c <= '9'
+		lower := c >= 'a' && c <= 'f'
+		upper := c >= 'A' && c <= 'F'
+		if !digit && !lower && !upper {
 			return false
 		}
 	}
@@ -294,19 +297,25 @@ func RewriteVersions(text, version, fp, replacement string) string {
 	return text
 }
 
+// billingBlock 是 system 里的一处 billing 块。
+type billingBlock struct {
+	index int
+	text  string
+}
+
 // billingBlocks 返回 system 里所有 billing 块的下标与文本。
-func billingBlocks(body []byte) [][2]any {
+func billingBlocks(body []byte) []billingBlock {
 	system := gjson.GetBytes(body, "system")
 	if !system.IsArray() {
 		return nil
 	}
-	out := make([][2]any, 0, 1)
+	out := make([]billingBlock, 0, 1)
 	index := -1
 	system.ForEach(func(_, item gjson.Result) bool {
 		index++
 		text := item.Get("text").String()
 		if strings.HasPrefix(text, BillingPrefix) {
-			out = append(out, [2]any{index, text})
+			out = append(out, billingBlock{index: index, text: text})
 		}
 		return true
 	})
@@ -321,7 +330,7 @@ func billingBlocks(body []byte) [][2]any {
 func RefreshAttribution(body []byte) []byte {
 	out := body
 	for _, block := range billingBlocks(body) {
-		index, text := block[0].(int), block[1].(string)
+		index, text := block.index, block.text
 		version, current, ok := ParseAttribution(text)
 		if !ok {
 			continue
@@ -342,7 +351,7 @@ func RefreshAttribution(body []byte) []byte {
 func SyncVersion(body []byte, version string) []byte {
 	out := body
 	for _, block := range billingBlocks(body) {
-		index, text := block[0].(int), block[1].(string)
+		index, text := block.index, block.text
 		old, fp, ok := ParseAttribution(text)
 		if !ok || old == version {
 			continue
@@ -418,7 +427,7 @@ func StampFirstParty(body []byte, promptID string, subagent bool, fallbackTurn s
 	if len(blocks) == 0 {
 		return body
 	}
-	index, text := blocks[0][0].(int), blocks[0][1].(string)
+	index, text := blocks[0].index, blocks[0].text
 	fields := parseFields(text)
 	// 裸 `cc_version` 与首段那个是同义键：一起收掉，以最后出现的为准。
 	headVersion, _ := takeField(&fields, headField)

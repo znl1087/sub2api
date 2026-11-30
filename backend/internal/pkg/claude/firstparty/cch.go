@@ -156,7 +156,8 @@ func CCHCut(body []byte) []byte {
 	i := 0
 	for i < len(body) {
 		isModel := len(body)-i >= len(model) && string(body[i:i+len(model)]) == modelLiteral
-		if !isModel && !(len(body)-i >= len(maxTokens) && string(body[i:i+len(maxTokens)]) == maxTokensLiteral) {
+		isMaxTokens := len(body)-i >= len(maxTokens) && string(body[i:i+len(maxTokens)]) == maxTokensLiteral
+		if !isModel && !isMaxTokens {
 			i++
 			continue
 		}

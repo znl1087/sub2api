@@ -25,7 +25,10 @@ func IsMessageID(id string) bool {
 	}
 	for i := 0; i < len(rest); i++ {
 		c := rest[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+		lower := c >= 'a' && c <= 'z'
+		upper := c >= 'A' && c <= 'Z'
+		digit := c >= '0' && c <= '9'
+		if !lower && !upper && !digit && c != '_' {
 			return false
 		}
 	}
