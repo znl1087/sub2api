@@ -912,7 +912,18 @@ func TestGatewayService_AnthropicOAuthMimic_RewritesSystemWithBillingBlock(t *te
 			// beta 集合按账号版本 × 模型族给出，不再是固定 12 项全集。
 			// 账号未绑定版本时落到全局版本，模型取自请求体。
 			wantProfile := account.ClaudeVersionProfile()
+			// 第一方姿态按请求特征整形：非默认工具集去 advanced-tool-use、
+			// 非 auto 权限去危险项、无 1h 去 extended-cache-ttl。
+			shapeDropped := map[string]bool{
+				"advanced-tool-use-2025-11-20":  true,
+				"dangerous-tool-use-2026-09-03": true,
+				"afk-mode-2026-01-31":           true,
+				"extended-cache-ttl-2025-04-11": true,
+			}
 			for _, beta := range wantProfile.BetasForModel(gjson.Get(tt.body, "model").String()) {
+				if shapeDropped[beta] {
+					continue
+				}
 				require.Truef(t, anthropicBetaTokensContains(finalBeta, beta), "missing mimic beta %s", beta)
 			}
 			require.False(t, anthropicBetaTokensContains(finalBeta, "client-only-beta"))
@@ -920,8 +931,10 @@ func TestGatewayService_AnthropicOAuthMimic_RewritesSystemWithBillingBlock(t *te
 			for _, kv := range wantProfile.Headers() {
 				require.Equal(t, kv[1], getHeaderRaw(upstream.lastReq.Header, kv[0]), "mimic fingerprint header %s", kv[0])
 			}
-			// 2.1.311 的真机 CLI 既不发 x-client-request-id 也不发 x-stainless-helper-method
-			require.Empty(t, getHeaderRaw(upstream.lastReq.Header, "x-client-request-id"))
+			// 第一方姿态必发这五个检测头；x-stainless-helper-method 仍不发。
+			for _, name := range []string{"x-claude-1p-request-class", "x-claude-code-prompt-id", "x-claude-code-request-class", "x-claude-code-sandy-plover", "x-client-request-id"} {
+				require.NotEmpty(t, getHeaderRaw(upstream.lastReq.Header, name), "missing first-party header %s", name)
+			}
 			require.Empty(t, getHeaderRaw(upstream.lastReq.Header, "x-stainless-helper-method"))
 
 			require.Equal(t, tt.wantModel, gjson.GetBytes(upstream.lastBody, "model").String())
@@ -929,7 +942,9 @@ func TestGatewayService_AnthropicOAuthMimic_RewritesSystemWithBillingBlock(t *te
 			require.True(t, system.Exists())
 			require.True(t, system.IsArray(), "system should be an array")
 			arr := system.Array()
-			require.Len(t, arr, 3, "system array should have billing block + cc prompt block + expansion block")
+			// 四块形态：计费头 + 身份 + 静态段 + 其余。原文块只在客户端确实带了
+			// 额外 system 时才有（纯身份句 + 无环境段时第四块为空，不会补空块）。
+			require.GreaterOrEqual(t, len(arr), 3)
 
 			billingText := arr[0].Get("text").String()
 			require.Contains(t, billingText, "x-anthropic-billing-header:")
@@ -943,21 +958,22 @@ func TestGatewayService_AnthropicOAuthMimic_RewritesSystemWithBillingBlock(t *te
 			require.Equal(t, wantIdentity, arr[1].Get("text").String())
 			require.False(t, arr[1].Get("cache_control").Exists(), "身份前缀 block 不应带 cache_control")
 
+			// 静态段带 scope，其余段是裸断点；第一方形态下原文留在第四块，不搬进 messages。
 			require.Equal(t, wantPrompt, arr[2].Get("text").String())
 			require.Equal(t, "ephemeral", arr[2].Get("cache_control.type").String())
+			// 5m 档不写 ttl 字段；OAuth 订阅者主循环按决策链第 6 档给 1h。
+			if ttl := arr[2].Get("cache_control.ttl").String(); ttl != "" {
+				require.Equal(t, "1h", ttl)
+			}
+			if len(arr) > 3 {
+				require.Contains(t, arr[3].Get("text").String(), tt.wantOriginalSystem)
+				require.Equal(t, "ephemeral", arr[3].Get("cache_control.type").String())
+				require.False(t, arr[3].Get("cache_control.scope").Exists())
+			}
 
-			// 原始 system prompt 应迁移至 messages 中。
 			messages := gjson.GetBytes(upstream.lastBody, "messages")
 			require.True(t, messages.IsArray())
-			firstMsg := messages.Array()[0]
-			require.Equal(t, "user", firstMsg.Get("role").String())
-			require.Contains(t, firstMsg.Get("content.0.text").String(), tt.wantOriginalSystem)
-			if tt.wantOriginalSystemCacheTTL != "" {
-				require.Equal(t, "ephemeral", firstMsg.Get("content.0.cache_control.type").String())
-				require.Equal(t, tt.wantOriginalSystemCacheTTL, firstMsg.Get("content.0.cache_control.ttl").String())
-			} else {
-				require.False(t, firstMsg.Get("content.0.cache_control").Exists())
-			}
+			require.NotContains(t, messages.Get("0.content.0.text").String(), "[System Instructions]")
 
 			if tt.wantMetadataUserID != "" {
 				require.Equal(t, tt.wantMetadataUserID, gjson.GetBytes(upstream.lastBody, "metadata.user_id").String())

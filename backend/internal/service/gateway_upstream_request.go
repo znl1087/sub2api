@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude/firstparty"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/tidwall/gjson"
@@ -158,6 +159,16 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
 		finalBetaHeader, finalBetaShouldSet = beta, true
 	}
+	// 第一方姿态：beta 集合按凭据与请求特征整形（锚点定位、末尾 cache-diagnosis）。
+	if tokenType == "oauth" && mimicClaudeCode {
+		flavor := firstparty.FlavorOauth
+		if tokenType != "oauth" {
+			flavor = firstparty.FlavorAPIKey
+		}
+		if shaped := shapeFirstPartyBetas(finalBetaHeader, firstPartyStateFrom(c), flavor, body); shaped != "" {
+			finalBetaHeader = shaped
+		}
+	}
 	finalBetaHeader = filterSonnet55ToolsetBeta(finalBetaHeader, body, modelID)
 
 	// 能力维度 body sanitize：与最终 anthropic-beta header 对称
@@ -221,6 +232,8 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// （user-agent/x-stainless-*/x-app/Accept/x-stainless-helper-method/x-client-request-id）
 	if tokenType == "oauth" && mimicClaudeCode {
 		applyClaudeCodeMimicHeaders(req, reqStream, &accountProfile, clientHeaders)
+		// 第一方信封头：与 body 里的 cc_prompt_id 同源。
+		applyFirstPartyHeaders(&req.Header, firstPartyStateFrom(c), clientHeaders)
 	}
 
 	// 写入最终 anthropic-beta header

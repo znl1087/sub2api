@@ -558,7 +558,7 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	}
 
 	systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
-	if systemPromptInjectionEnabled {
+	if systemPromptInjectionEnabled && !firstPartyEnvelopeEnabled() && !systemHasBillingAttributionBlock(body) {
 		systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(model, systemPromptBlocks)
 		body = rewriteSystemForNonClaudeCodeWithPromptBlocks(body, normalizeSystemParam(systemRaw), systemPrompt, systemPromptBlocks, account.ClaudeVersionProfile().Version)
 	}
@@ -597,6 +597,9 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	} else {
 		body = applyToolsLastCacheBreakpoint(body)
 	}
+
+	// 第一方信封：与 /v1/messages 主路径同源，放在最后一步。
+	body = s.applyClaudeFirstPartyEnvelope(ctx, c, account, body, model)
 
 	return body
 }

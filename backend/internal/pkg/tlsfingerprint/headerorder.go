@@ -31,7 +31,18 @@ var headerWireOrder = [][2]string{
 	{"anthropic-beta", "anthropic-beta"},
 	{"anthropic-dangerous-direct-browser-access", "anthropic-dangerous-direct-browser-access"},
 	{"anthropic-version", "anthropic-version"},
+	{"x-api-key", "x-api-key"},
 	{"x-app", "x-app"},
+	// 第一方专属五项与子代理可选三项：真机只在这些位置出现（`x-app` 之后、
+	// `Connection` 之前），代理姿态下不构造，留着不影响任何字节。
+	{"x-claude-1p-request-class", "x-claude-1p-request-class"},
+	{"x-claude-code-agent-id", "x-claude-code-agent-id"},
+	{"x-claude-code-agent-type", "x-claude-code-agent-type"},
+	{"x-claude-code-prev-tool-durations", "x-claude-code-prev-tool-durations"},
+	{"x-claude-code-prompt-id", "x-claude-code-prompt-id"},
+	{"x-claude-code-request-class", "x-claude-code-request-class"},
+	{"x-claude-code-sandy-plover", "x-claude-code-sandy-plover"},
+	{"x-client-request-id", "x-client-request-id"},
 }
 
 // headerWireTailOrder 是传输层追加的尾部四项，顺序固定。
