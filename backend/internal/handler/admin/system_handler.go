@@ -62,9 +62,21 @@ func NewSystemHandler(updateSvc systemUpdateService, lockSvc *service.SystemOper
 // GetVersion returns the current version
 // GET /api/v1/admin/system/version
 func (h *SystemHandler) GetVersion(c *gin.Context) {
-	info, _ := h.updateSvc.CheckUpdate(c.Request.Context(), false)
-	response.Success(c, gin.H{
-		"version": info.CurrentVersion,
+	info, err := h.updateSvc.CheckUpdate(c.Request.Context(), false)
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	response.Success(c, struct {
+		Version   string `json:"version"`
+		Commit    string `json:"commit,omitempty"`
+		BuildTag  string `json:"build_tag,omitempty"`
+		BuildDate string `json:"build_date,omitempty"`
+	}{
+		Version:   info.CurrentVersion,
+		Commit:    info.Commit,
+		BuildTag:  info.BuildTag,
+		BuildDate: info.BuildDate,
 	})
 }
 

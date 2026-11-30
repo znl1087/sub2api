@@ -10,7 +10,7 @@
             ? 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-900/30 dark:text-amber-400 dark:hover:bg-amber-900/50'
             : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-800 dark:text-dark-400 dark:hover:bg-dark-700'
         ]"
-        :title="hasUpdate ? t('version.updateAvailable') : t('version.upToDate')"
+        :title="badgeTitle"
       >
         <span v-if="badgeVersion" class="font-medium">{{ badgeVersion }}</span>
         <span
@@ -112,6 +112,15 @@
                       : t('version.upToDate')
                   }}
                 </p>
+                <dl
+                  v-if="buildDetails.length"
+                  class="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-left text-xs text-gray-500 dark:text-dark-400"
+                >
+                  <template v-for="detail in buildDetails" :key="detail.label">
+                    <dt>{{ detail.label }}</dt>
+                    <dd class="break-all font-mono" :title="detail.title">{{ detail.value }}</dd>
+                  </template>
+                </dl>
               </div>
 
               <!-- Priority 1: Update error (must check before hasUpdate) -->
@@ -674,13 +683,30 @@ const loading = computed(() => appStore.versionLoading)
 const currentVersion = computed(() => appStore.currentVersion || props.version || '')
 const configuredDisplayVersion = import.meta.env.VITE_DISPLAY_VERSION?.trim()
 const badgeVersion = computed(() => {
-  const technicalVersion = isAdmin.value ? currentVersion.value : props.version
-  return configuredDisplayVersion || (technicalVersion ? `v${technicalVersion}` : '')
+  if (!isAdmin.value) {
+    return configuredDisplayVersion || (props.version ? `v${props.version}` : '')
+  }
+  if (!currentVersion.value) return ''
+
+  const revision = appStore.buildMetadata.build_tag?.match(/(?:^|-)(r\d+)(?=-|$)/)?.[1]
+  return revision ? `v${currentVersion.value} · ${revision}` : `v${currentVersion.value}`
 })
 const latestVersion = computed(() => appStore.latestVersion)
 const hasUpdate = computed(() => appStore.hasUpdate)
 const releaseInfo = computed(() => appStore.releaseInfo)
 const buildType = computed(() => appStore.buildType)
+const buildDetails = computed(() => {
+  const { build_tag, commit, build_date } = appStore.buildMetadata
+  return [
+    { label: t('version.buildTag'), value: build_tag },
+    { label: t('version.commit'), value: commit?.slice(0, 8), title: commit },
+    { label: t('version.buildDate'), value: build_date }
+  ].filter((detail) => detail.value)
+})
+const badgeTitle = computed(() => {
+  const status = hasUpdate.value ? t('version.updateAvailable') : t('version.upToDate')
+  return [status, ...buildDetails.value.map(({ label, value }) => `${label}: ${value}`)].join('\n')
+})
 
 // Update process states (local to this component)
 const updating = ref(false)

@@ -34,6 +34,7 @@ var (
 	Version   = ""
 	Commit    = "unknown"
 	Date      = "unknown"
+	BuildTag  = ""
 	BuildType = "source" // "source" for manual builds, "release" for CI builds (set by ldflags)
 )
 
@@ -63,6 +64,9 @@ func main() {
 
 	if *showVersion {
 		log.Printf("Sub2API %s (commit: %s, built: %s)\n", Version, Commit, Date)
+		if BuildTag != "" {
+			log.Printf("Build tag: %s", BuildTag)
+		}
 		return
 	}
 
@@ -146,6 +150,15 @@ func runMainServer() {
 	buildInfo := handler.BuildInfo{
 		Version:   Version,
 		BuildType: BuildType,
+		Commit:    Commit,
+		BuildTag:  BuildTag,
+		BuildDate: Date,
+	}
+	if buildInfo.Commit == "unknown" || buildInfo.Commit == "docker" {
+		buildInfo.Commit = ""
+	}
+	if buildInfo.BuildDate == "unknown" {
+		buildInfo.BuildDate = ""
 	}
 
 	app, err := initializeApplication(buildInfo)

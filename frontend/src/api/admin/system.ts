@@ -11,7 +11,13 @@ export interface ReleaseInfo {
   html_url: string
 }
 
-export interface VersionInfo {
+export interface BuildMetadata {
+  commit?: string
+  build_tag?: string
+  build_date?: string
+}
+
+export interface VersionInfo extends BuildMetadata {
   current_version: string
   latest_version: string
   has_update: boolean
@@ -21,11 +27,13 @@ export interface VersionInfo {
   build_type: string // "source" for manual builds, "release" for CI builds
 }
 
+type CurrentVersionInfo = BuildMetadata & { version: string }
+
 /**
  * Get current version
  */
-export async function getVersion(): Promise<{ version: string }> {
-  const { data } = await apiClient.get<{ version: string }>('/admin/system/version')
+export async function getVersion(): Promise<CurrentVersionInfo> {
+  const { data } = await apiClient.get<CurrentVersionInfo>('/admin/system/version')
   return data
 }
 

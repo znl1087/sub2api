@@ -98,6 +98,7 @@ func newSystemHandlerTestRouter(t *testing.T, updateSvc *systemHandlerUpdateServ
 	handler := NewSystemHandler(updateSvc, lockSvc)
 
 	router := gin.New()
+	router.GET("/api/v1/admin/system/version", handler.GetVersion)
 	router.POST("/api/v1/admin/system/update", handler.PerformUpdate)
 	router.POST("/api/v1/admin/system/rollback", handler.Rollback)
 	router.GET("/api/v1/admin/system/rollback-versions", handler.GetRollbackVersions)
@@ -115,6 +116,34 @@ func requireSystemLockStatus(t *testing.T, repo *memoryIdempotencyRepoStub, want
 		}
 	}
 	t.Fatalf("system lock status %q not found in records: %#v", wantStatus, repo.data)
+}
+
+func TestSystemHandlerGetVersion(t *testing.T) {
+	updateSvc := &systemHandlerUpdateServiceStub{
+		updateInfo: &service.UpdateInfo{
+			CurrentVersion: "0.2.26",
+			Commit:         "a1b2c3d4",
+			BuildTag:       "parity-v0226-r31-a1b2c3d4",
+			BuildDate:      "2026-11-30T12:34:56Z",
+		},
+	}
+	router := newSystemHandlerTestRouter(t, updateSvc, newMemoryIdempotencyRepoStub())
+	getVersion := func() json.RawMessage {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/system/version", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var response struct {
+			Data json.RawMessage `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+		return response.Data
+	}
+
+	require.JSONEq(t, `{"version":"0.2.26","commit":"a1b2c3d4","build_tag":"parity-v0226-r31-a1b2c3d4","build_date":"2026-11-30T12:34:56Z"}`, string(getVersion()))
+
+	updateSvc.updateInfo = &service.UpdateInfo{CurrentVersion: "0.2.26"}
+	require.JSONEq(t, `{"version":"0.2.26"}`, string(getVersion()))
 }
 
 func TestSystemHandlerPerformUpdateAlreadyUpToDateReturnsOK(t *testing.T) {
