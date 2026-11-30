@@ -20,6 +20,9 @@ export default {
   // Version Badge
   version: {
     currentVersion: 'Current Version',
+    buildTag: 'Build tag',
+    commit: 'Commit',
+    buildDate: 'Build time',
     latestVersion: 'Latest Version',
     upToDate: "You're running the latest version.",
     updateAvailable: 'A new version is available!',

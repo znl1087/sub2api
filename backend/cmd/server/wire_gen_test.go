@@ -14,10 +14,16 @@ func TestProvideServiceBuildInfo(t *testing.T) {
 	in := handler.BuildInfo{
 		Version:   "v-test",
 		BuildType: "release",
+		Commit:    "a1b2c3d4",
+		BuildTag:  "parity-v0226-r31-a1b2c3d4",
+		BuildDate: "2026-11-30T12:34:56Z",
 	}
 	out := provideServiceBuildInfo(in)
 	require.Equal(t, in.Version, out.Version)
 	require.Equal(t, in.BuildType, out.BuildType)
+	require.Equal(t, in.Commit, out.Commit)
+	require.Equal(t, in.BuildTag, out.BuildTag)
+	require.Equal(t, in.BuildDate, out.BuildDate)
 }
 
 func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {

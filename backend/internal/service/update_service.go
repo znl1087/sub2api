@@ -61,19 +61,17 @@ type GitHubReleaseClient interface {
 
 // UpdateService handles software updates
 type UpdateService struct {
-	cache          UpdateCache
-	githubClient   GitHubReleaseClient
-	currentVersion string
-	buildType      string // "source" for manual builds, "release" for CI builds
+	cache        UpdateCache
+	githubClient GitHubReleaseClient
+	buildInfo    BuildInfo
 }
 
 // NewUpdateService creates a new UpdateService
-func NewUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, version, buildType string) *UpdateService {
+func NewUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, buildInfo BuildInfo) *UpdateService {
 	return &UpdateService{
-		cache:          cache,
-		githubClient:   githubClient,
-		currentVersion: version,
-		buildType:      buildType,
+		cache:        cache,
+		githubClient: githubClient,
+		buildInfo:    buildInfo,
 	}
 }
 
@@ -86,6 +84,9 @@ type UpdateInfo struct {
 	Cached         bool         `json:"cached"`
 	Warning        string       `json:"warning,omitempty"`
 	BuildType      string       `json:"build_type"` // "source" or "release"
+	Commit         string       `json:"commit,omitempty"`
+	BuildTag       string       `json:"build_tag,omitempty"`
+	BuildDate      string       `json:"build_date,omitempty"`
 }
 
 // ReleaseInfo contains GitHub release details
@@ -146,18 +147,26 @@ func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*UpdateInf
 			cached.Warning = "Using cached data: " + err.Error()
 			return cached, nil
 		}
-		return &UpdateInfo{
-			CurrentVersion: s.currentVersion,
-			LatestVersion:  s.currentVersion,
-			HasUpdate:      false,
-			Warning:        err.Error(),
-			BuildType:      s.buildType,
-		}, nil
+		info := s.newUpdateInfo(s.buildInfo.Version)
+		info.Warning = err.Error()
+		return info, nil
 	}
 
 	// Cache result
 	s.saveToCache(ctx, info)
 	return info, nil
+}
+
+func (s *UpdateService) newUpdateInfo(latestVersion string) *UpdateInfo {
+	return &UpdateInfo{
+		CurrentVersion: s.buildInfo.Version,
+		LatestVersion:  latestVersion,
+		HasUpdate:      compareVersions(s.buildInfo.Version, latestVersion) < 0,
+		BuildType:      s.buildInfo.BuildType,
+		Commit:         s.buildInfo.Commit,
+		BuildTag:       s.buildInfo.BuildTag,
+		BuildDate:      s.buildInfo.BuildDate,
+	}
 }
 
 // PerformUpdate downloads and applies the update
@@ -379,7 +388,7 @@ func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*GitHubR
 			continue
 		}
 		// Only versions strictly older than current (also excludes current itself)
-		if compareVersions(v, s.currentVersion) >= 0 {
+		if compareVersions(v, s.buildInfo.Version) >= 0 {
 			continue
 		}
 		seen[v] = true
@@ -416,20 +425,15 @@ func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, er
 		}
 	}
 
-	return &UpdateInfo{
-		CurrentVersion: s.currentVersion,
-		LatestVersion:  latestVersion,
-		HasUpdate:      compareVersions(s.currentVersion, latestVersion) < 0,
-		ReleaseInfo: &ReleaseInfo{
-			Name:        release.Name,
-			Body:        release.Body,
-			PublishedAt: release.PublishedAt,
-			HTMLURL:     release.HTMLURL,
-			Assets:      assets,
-		},
-		Cached:    false,
-		BuildType: s.buildType,
-	}, nil
+	info := s.newUpdateInfo(latestVersion)
+	info.ReleaseInfo = &ReleaseInfo{
+		Name:        release.Name,
+		Body:        release.Body,
+		PublishedAt: release.PublishedAt,
+		HTMLURL:     release.HTMLURL,
+		Assets:      assets,
+	}
+	return info, nil
 }
 
 func (s *UpdateService) downloadFile(ctx context.Context, downloadURL, dest string) error {
@@ -612,14 +616,10 @@ func (s *UpdateService) getFromCache(ctx context.Context) (*UpdateInfo, error) {
 		return nil, fmt.Errorf("cache expired")
 	}
 
-	return &UpdateInfo{
-		CurrentVersion: s.currentVersion,
-		LatestVersion:  cached.Latest,
-		HasUpdate:      compareVersions(s.currentVersion, cached.Latest) < 0,
-		ReleaseInfo:    cached.ReleaseInfo,
-		Cached:         true,
-		BuildType:      s.buildType,
-	}, nil
+	info := s.newUpdateInfo(cached.Latest)
+	info.ReleaseInfo = cached.ReleaseInfo
+	info.Cached = true
+	return info, nil
 }
 
 func (s *UpdateService) saveToCache(ctx context.Context, info *UpdateInfo) {

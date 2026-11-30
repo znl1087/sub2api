@@ -9,6 +9,7 @@ import type { Toast, ToastType, PublicSettings } from '@/types'
 import { i18n } from '@/i18n'
 import {
   checkUpdates as checkUpdatesAPI,
+  type BuildMetadata,
   type VersionInfo,
   type ReleaseInfo
 } from '@/api/admin/system'
@@ -42,6 +43,7 @@ export const useAppStore = defineStore('app', () => {
   const latestVersion = ref<string>('')
   const hasUpdate = ref<boolean>(false)
   const buildType = ref<string>('source')
+  const buildMetadata = ref<BuildMetadata>({})
   const releaseInfo = ref<ReleaseInfo | null>(null)
 
   // Auto-incrementing ID for toasts
@@ -248,6 +250,7 @@ export const useAppStore = defineStore('app', () => {
         latest_version: latestVersion.value,
         has_update: hasUpdate.value,
         build_type: buildType.value,
+        ...buildMetadata.value,
         release_info: releaseInfo.value || undefined,
         cached: true
       }
@@ -265,6 +268,11 @@ export const useAppStore = defineStore('app', () => {
       latestVersion.value = data.latest_version
       hasUpdate.value = data.has_update
       buildType.value = data.build_type || 'source'
+      buildMetadata.value = {
+        commit: data.commit,
+        build_tag: data.build_tag,
+        build_date: data.build_date
+      }
       releaseInfo.value = data.release_info || null
       versionLoaded.value = true
       return data
@@ -462,6 +470,7 @@ export const useAppStore = defineStore('app', () => {
     latestVersion,
     hasUpdate,
     buildType,
+    buildMetadata,
     releaseInfo,
 
     // Computed

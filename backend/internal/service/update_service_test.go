@@ -29,12 +29,13 @@ func (s *updateServiceCacheStub) SetUpdateInfo(_ context.Context, data string, _
 
 type updateServiceGitHubClientStub struct {
 	release        *GitHubRelease
+	latestErr      error
 	recentReleases []*GitHubRelease
 	recentErr      error
 }
 
 func (s *updateServiceGitHubClientStub) FetchLatestRelease(context.Context, string) (*GitHubRelease, error) {
-	return s.release, nil
+	return s.release, s.latestErr
 }
 
 func (s *updateServiceGitHubClientStub) FetchRecentReleases(context.Context, string, int) ([]*GitHubRelease, error) {
@@ -49,6 +50,42 @@ func (s *updateServiceGitHubClientStub) FetchChecksumFile(context.Context, strin
 	panic("FetchChecksumFile should not be called when no update is available")
 }
 
+func TestUpdateServiceCheckUpdateUsesRunningBuildMetadata(t *testing.T) {
+	ctx := context.Background()
+	cache := &updateServiceCacheStub{}
+	client := &updateServiceGitHubClientStub{release: &GitHubRelease{TagName: "v0.2.27"}}
+	previous := NewUpdateService(cache, client, BuildInfo{Version: "0.2.26", BuildType: "release"})
+	_, err := previous.CheckUpdate(ctx, true)
+	require.NoError(t, err)
+
+	build := BuildInfo{
+		Version:   "0.2.26",
+		BuildType: "release",
+		Commit:    "a1b2c3d4",
+		BuildTag:  "parity-v0226-r31-a1b2c3d4",
+		BuildDate: "2026-11-30T12:34:56Z",
+	}
+	svc := ProvideUpdateService(cache, client, build)
+	check := func(force, cached bool) {
+		t.Helper()
+		info, err := svc.CheckUpdate(ctx, force)
+		require.NoError(t, err)
+		require.Equal(t, cached, info.Cached)
+		require.Equal(t, build.Version, info.CurrentVersion)
+		require.Equal(t, build.BuildType, info.BuildType)
+		require.Equal(t, build.Commit, info.Commit)
+		require.Equal(t, build.BuildTag, info.BuildTag)
+		require.Equal(t, build.BuildDate, info.BuildDate)
+	}
+
+	check(false, true)
+	check(true, false)
+	client.latestErr = errors.New("github unavailable")
+	check(true, true)
+	cache.data = ""
+	check(true, false)
+}
+
 func TestUpdateServicePerformUpdateNoUpdateReturnsSentinel(t *testing.T) {
 	svc := NewUpdateService(
 		&updateServiceCacheStub{},
@@ -58,8 +95,7 @@ func TestUpdateServicePerformUpdateNoUpdateReturnsSentinel(t *testing.T) {
 				Name:    "v0.1.132",
 			},
 		},
-		"0.1.132",
-		"release",
+		BuildInfo{Version: "0.1.132", BuildType: "release"},
 	)
 
 	err := svc.PerformUpdate(context.Background())
@@ -73,8 +109,7 @@ func newRollbackTestService(current string, releases []*GitHubRelease) *UpdateSe
 	return NewUpdateService(
 		&updateServiceCacheStub{},
 		&updateServiceGitHubClientStub{recentReleases: releases},
-		current,
-		"release",
+		BuildInfo{Version: current, BuildType: "release"},
 	)
 }
 
@@ -135,8 +170,7 @@ func TestUpdateServiceListRollbackVersionsPropagatesFetchError(t *testing.T) {
 	svc := NewUpdateService(
 		&updateServiceCacheStub{},
 		&updateServiceGitHubClientStub{recentErr: errors.New("github unavailable")},
-		"0.1.147",
-		"release",
+		BuildInfo{Version: "0.1.147", BuildType: "release"},
 	)
 
 	_, err := svc.ListRollbackVersions(context.Background())

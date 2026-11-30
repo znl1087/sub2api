@@ -20,6 +20,9 @@ export default {
   // Version Badge
   version: {
     currentVersion: '当前版本',
+    buildTag: '构建标签',
+    commit: '提交',
+    buildDate: '构建时间',
     latestVersion: '最新版本',
     upToDate: '已是最新版本',
     updateAvailable: '有新版本可用！',
