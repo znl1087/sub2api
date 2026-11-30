@@ -148,7 +148,8 @@ func TestForwardAsResponses_ClaudeMessageCacheScope(t *testing.T) {
 					require.Equal(t, tt.wantHistory, len(paths) > 0)
 					if tt.wantHistory {
 						last := len(gjson.GetBytes(upstream.lastBody, "messages").Array()) - 1
-						require.Equal(t, "5m", gjson.GetBytes(upstream.lastBody, fmt.Sprintf("messages.%d.content.0.cache_control.ttl", last)).String())
+						// OAuth 订阅者主循环按 TTL 决策链给 1h。
+						require.Equal(t, "1h", gjson.GetBytes(upstream.lastBody, fmt.Sprintf("messages.%d.content.0.cache_control.ttl", last)).String())
 					}
 					if previous != nil {
 						before := cacheIndependentMessages(t, previous).([]any)

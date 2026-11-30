@@ -230,9 +230,16 @@ func TestForward_PerTurnControlMessageOutputConfig(t *testing.T) {
 				} else {
 					require.Len(t, messages, 3)
 				}
-				require.Equal(t, "Hello", messages[0].Get("content").String())
-				require.Equal(t, "Hi", messages[1].Get("content").String())
-				require.Equal(t, "Summarize that in one sentence.", messages[len(messages)-1].Get("content").String())
+				// 第一方形态会把字符串 content 包成带断点的单块（尾部断点）。
+				text := func(msg gjson.Result) string {
+					if msg.Get("content").IsArray() {
+						return msg.Get("content.0.text").String()
+					}
+					return msg.Get("content").String()
+				}
+				require.Equal(t, "Hello", text(messages[0]))
+				require.Equal(t, "Hi", text(messages[1]))
+				require.Equal(t, "Summarize that in one sentence.", text(messages[len(messages)-1]))
 				require.Equal(t, "high", gjson.GetBytes(upstream.lastBody, "output_config.effort").String())
 			})
 		}

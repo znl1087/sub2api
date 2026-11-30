@@ -372,34 +372,6 @@ func deleteKeys(pairs [][2]string, keys ...string) [][2]string {
 	return kept
 }
 
-// orderedLeftovers rebuilds the surviving query parameters in their original
-// order, taking the values from params.
-func orderedLeftovers(long string, params url.Values) url.Values {
-	ordered := url.Values{}
-	query := long
-	if idx := strings.IndexByte(query, '?'); idx != -1 {
-		query = query[idx+1:]
-	}
-	for _, pair := range strings.Split(query, "&") {
-		if pair == "" {
-			continue
-		}
-		key, _, _ := strings.Cut(pair, "=")
-		key, err := url.QueryUnescape(key)
-		if err != nil {
-			continue
-		}
-		if _, kept := params[key]; !kept {
-			continue
-		}
-		if _, seen := ordered[key]; seen {
-			continue
-		}
-		ordered[key] = params[key]
-	}
-	return ordered
-}
-
 // searchParamsEncode serializes a query the way URLSearchParams#toString does:
 // keys in insertion order, ":" left alone, a space as "+", and any other byte
 // outside the spec's safe set percent-encoded.
@@ -425,12 +397,12 @@ func searchParamsEscape(value string) string {
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
 			c == '*', c == '-', c == '.', c == '_':
-			b.WriteByte(c)
+			_ = b.WriteByte(c)
 		case c == ' ':
-			b.WriteByte('+')
+			_ = b.WriteByte('+')
 		default:
-			b.WriteByte('%')
-			b.WriteString(strings.ToUpper(hex.EncodeToString([]byte{c})))
+			_ = b.WriteByte('%')
+			_, _ = b.WriteString(strings.ToUpper(hex.EncodeToString([]byte{c})))
 		}
 	}
 	return b.String()

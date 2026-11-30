@@ -424,17 +424,17 @@ func reorderClaudeBodyKeys(body []byte) []byte {
 	ordered = append(ordered, rest...)
 
 	var buf bytes.Buffer
-	buf.WriteByte('{')
+	_ = buf.WriteByte('{')
 	for i, k := range ordered {
 		if i > 0 {
-			buf.WriteByte(',')
+			_ = buf.WriteByte(',')
 		}
 		kb, _ := json.Marshal(k)
-		buf.Write(kb)
-		buf.WriteByte(':')
-		buf.Write(src[k])
+		_, _ = buf.Write(kb)
+		_ = buf.WriteByte(':')
+		_, _ = buf.Write(src[k])
 	}
-	buf.WriteByte('}')
+	_ = buf.WriteByte('}')
 	return buf.Bytes()
 }
 
@@ -552,13 +552,14 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	body []byte,
 	systemRaw any,
 	model string,
+	allowHistory bool,
 ) []byte {
 	if account == nil || !account.IsOAuth() || len(body) == 0 {
 		return body
 	}
 
 	systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
-	if systemPromptInjectionEnabled {
+	if systemPromptInjectionEnabled && !firstPartyEnvelopeEnabled() && !systemHasBillingAttributionBlock(body) {
 		systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(model, systemPromptBlocks)
 		body = rewriteSystemForNonClaudeCodeWithPromptBlocks(body, normalizeSystemParam(systemRaw), systemPrompt, systemPromptBlocks, account.ClaudeVersionProfile().Version)
 	}
@@ -597,6 +598,9 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	} else {
 		body = applyToolsLastCacheBreakpoint(body)
 	}
+
+	// 第一方信封：与 /v1/messages 主路径同源，放在最后一步。
+	body = s.applyClaudeFirstPartyEnvelope(ctx, c, account, body, model, allowHistory)
 
 	return body
 }

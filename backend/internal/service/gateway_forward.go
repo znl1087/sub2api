@@ -261,7 +261,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			// Parrot 的 transform_request 从不检查客户端 system 内容，直接覆盖。
 			systemRaw, _ := parsed.SystemValue()
 			systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
-			if systemPromptInjectionEnabled {
+			// 客户端自己签了 billing 块（真 CLI / 上游网关转发）：保留它的 system 原样，
+			// 只由第一方信封补字段与重算 cch，重切 system 会破坏它的 prompt cache 前缀。
+			// 第一方信封开着时由它重切 system（四块形态），旧的三段 + 搬移只在
+			// 信封关闭或客户端已自带 billing 块时使用。
+			if systemPromptInjectionEnabled && !firstPartyEnvelopeEnabled() && !systemHasBillingAttributionBlock(body) {
 				if err := replaceBody(rewriteSystemForNonClaudeCodeWithPromptBlocks(body, systemRaw, systemPrompt, systemPromptBlocks, account.ClaudeVersionProfile().Version)); err != nil {
 					return nil, err
 				}
@@ -305,6 +309,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				if err := replaceBody(applyToolsLastCacheBreakpoint(body)); err != nil {
 					return nil, err
 				}
+			}
+			// 第一方信封：system 四块形态、缓存形态、cch 重算与顶层 diagnostics。
+			// 放在最后一步，让它的键序与 cch 落在最终字节上。
+			if err := replaceBody(s.applyClaudeFirstPartyEnvelope(ctx, c, account, body, reqModel, true)); err != nil {
+				return nil, err
 			}
 		} else if account.IsOAuth() && isClaudeCode {
 			// 真 Claude Code 客户端 + API-key 认证：不重写 system，只补订阅通道必需而

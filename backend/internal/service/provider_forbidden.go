@@ -77,7 +77,7 @@ func classifyProviderForbidden(account *Account, status int, body []byte) provid
 		messages = append(messages, strings.ToLower(strings.TrimSpace(string(body))))
 	}
 	for _, message := range messages {
-		for _, phrase := range []string{"account has been disabled", "account has been suspended", "account is suspended", "organization has been disabled", "organization has been suspended", "workspace has been deactivated", "api key has been revoked", "invalid api key"} {
+		for _, phrase := range []string{"account has been disabled", "account has been suspended", "account is suspended", "organization has been disabled", "organization has been suspended", "workspace has been deactivated", "workspace has been suspended", "workspace is suspended", "api key has been revoked", "invalid api key", "credential rejected"} {
 			if strings.Contains(message, phrase) {
 				return providerForbiddenAccount
 			}

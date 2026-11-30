@@ -173,7 +173,7 @@ func captureClientHello(t *testing.T, profile *Profile, addr string) []byte {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	type result struct {
 		b   []byte
@@ -186,8 +186,8 @@ func captureClientHello(t *testing.T, profile *Profile, addr string) []byte {
 			ch <- result{err: err}
 			return
 		}
-		defer conn.Close()
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		hdr := make([]byte, 5)
 		if _, err := io.ReadFull(conn, hdr); err != nil {
 			ch <- result{err: err}
@@ -237,7 +237,7 @@ func TestClientHelloSNILeadsExtensionList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	type result struct {
 		b   []byte
@@ -250,8 +250,8 @@ func TestClientHelloSNILeadsExtensionList(t *testing.T) {
 			ch <- result{err: err}
 			return
 		}
-		defer conn.Close()
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		hdr := make([]byte, 5)
 		if _, err := io.ReadFull(conn, hdr); err != nil {
 			ch <- result{err: err}
@@ -303,7 +303,7 @@ func TestDumpEmittedHello(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	out := make(chan []byte, 1)
 	go func() {
@@ -311,8 +311,8 @@ func TestDumpEmittedHello(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		hdr := make([]byte, 5)
 		if _, err := io.ReadFull(conn, hdr); err != nil {
 			return

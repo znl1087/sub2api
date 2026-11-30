@@ -276,11 +276,13 @@ func TestCodexForkKeepsParentPromptCacheKeyUpstream(t *testing.T) {
 			}
 
 			parentHeader, parentBody := forward("parent-session", "parent-session")
+			println("PARENT key", gjson.GetBytes(parentBody, "prompt_cache_key").String(), "sess", gjson.GetBytes(parentBody, "client_metadata.session_id").String())
 			parentKey := gjson.GetBytes(parentBody, "prompt_cache_key").String()
 			require.NotEqual(t, "parent-session", parentKey, "the key is account-scoped")
 			require.Equal(t, gjson.GetBytes(parentBody, "client_metadata.session_id").String(), parentKey)
 
 			forkHeader, forkBody := forward("parent-session", "fork-session")
+			println("FORK key", gjson.GetBytes(forkBody, "prompt_cache_key").String(), "sess", gjson.GetBytes(forkBody, "client_metadata.session_id").String())
 			require.Equal(t, parentKey, gjson.GetBytes(forkBody, "prompt_cache_key").String(),
 				"a fork keeps its parent's upstream cache key")
 			require.Equal(t, parentHeader.Get("session_id"), forkHeader.Get("session_id"))

@@ -70,24 +70,24 @@ func marshalCodexOrderedObject(obj map[string]any, prefer []string) ([]byte, err
 	keys = append(keys, rest...)
 
 	var buf bytes.Buffer
-	buf.WriteByte('{')
+	_ = buf.WriteByte('{')
 	for i, key := range keys {
 		if i > 0 {
-			buf.WriteByte(',')
+			_ = buf.WriteByte(',')
 		}
 		keyJSON, err := json.Marshal(key)
 		if err != nil {
 			return nil, err
 		}
-		buf.Write(keyJSON)
-		buf.WriteByte(':')
+		_, _ = buf.Write(keyJSON)
+		_ = buf.WriteByte(':')
 		valueJSON, err := json.Marshal(obj[key])
 		if err != nil {
 			return nil, err
 		}
-		buf.Write(valueJSON)
+		_, _ = buf.Write(valueJSON)
 	}
-	buf.WriteByte('}')
+	_ = buf.WriteByte('}')
 	return buf.Bytes(), nil
 }
 

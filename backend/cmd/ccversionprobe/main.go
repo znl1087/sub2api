@@ -415,7 +415,7 @@ func parseCaptureFile(path, kind string) (*capture, error) {
 		if err := json.Indent(&buf, doc.Tools, "", " "); err != nil {
 			return nil, fmt.Errorf("tools 无法格式化: %w", err)
 		}
-		buf.WriteByte('\n')
+		_ = buf.WriteByte('\n')
 		cap.Tools = buf.Bytes()
 	}
 	return cap, nil
@@ -771,9 +771,9 @@ func slugFor(model string) string {
 	for _, r := range model {
 		switch {
 		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
+			_, _ = b.WriteRune(r)
 		default:
-			b.WriteByte('-')
+			_ = b.WriteByte('-')
 		}
 	}
 	return strings.Trim(b.String(), "-")
@@ -1113,7 +1113,7 @@ func probeBinary(version, platform string) (*binaryInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("download %s: http %d", version, resp.StatusCode)
 	}
@@ -1127,8 +1127,8 @@ func probeBinary(version, platform string) (*binaryInfo, error) {
 		return nil, err
 	}
 	defer func() {
-		f.Close()
-		os.Remove(f.Name())
+		_ = f.Close()
+		_ = os.Remove(f.Name())
 	}()
 	if _, err := f.Write(bin); err != nil {
 		return nil, err
@@ -1151,7 +1151,7 @@ func extractLargestFile(r io.Reader) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer gz.Close()
+	defer func() { _ = gz.Close() }()
 
 	tr := tar.NewReader(gz)
 	var best []byte
@@ -1249,9 +1249,11 @@ func scanBinary(r io.Reader) (*binaryInfo, error) {
 
 	if stainlessVar != "" {
 		if cur, ok := stainlessValues[stainlessVar]; !ok || !isDottedTriple(cur) {
-			if _, err := r.(io.Seeker).Seek(0, io.SeekStart); err == nil {
-				if v := findVarDefinition(bufio.NewReaderSize(r, 1<<20), stainlessVar); v != "" {
-					stainlessValues[stainlessVar] = v
+			if seeker, isSeeker := r.(io.Seeker); isSeeker {
+				if _, err := seeker.Seek(0, io.SeekStart); err == nil {
+					if v := findVarDefinition(bufio.NewReaderSize(r, 1<<20), stainlessVar); v != "" {
+						stainlessValues[stainlessVar] = v
+					}
 				}
 			}
 		}
@@ -1379,7 +1381,7 @@ func httpGet(url string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("http %d", resp.StatusCode)
 	}

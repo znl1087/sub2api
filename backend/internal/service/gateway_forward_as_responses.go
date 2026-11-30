@@ -115,7 +115,8 @@ func (s *GatewayService) ForwardAsResponses(
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
 	if shouldMimicClaudeCode {
-		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel)
+		allowHistory := s.settingService == nil || s.settingService.IsClaudeResponsesMessageCacheEnabled(ctx)
+		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
 	}
 
 	// Responses clients do not supply Anthropic conversation cache breakpoints.

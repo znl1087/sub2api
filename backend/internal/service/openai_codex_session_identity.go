@@ -311,10 +311,39 @@ func ensureCodexConfigurationUpdate(body []byte) ([]byte, bool) {
 // 顺序问题：client_metadata 的补齐早于 session-id 的跨用户隔离改写，因此 body 记录的是
 // 改写前的会话；而真机的头、metadata、client_metadata、prompt_cache_key 四者恒等。
 // 不跟随就会留下「头说 A、体说 B」的拼接痕迹。只在确实存在对应字段时改，不新造。
-func syncCodexBodySessionIdentity(body []byte, h http.Header) ([]byte, bool) {
+//
+// prompt_cache_key 只在可证明是会话默认值时跟随：真机它与 session 同值，但第三方
+// 客户端的缓存键是独立语义，无条件改写成派生值会丢上游前缀缓存命中。
+// clientSessionID 是隔离改写前的客户端会话声明；ephemeral fork（如 thread/sample）
+// 在自己的 client_metadata 里报新会话、却沿用父会话的 session-id 头与缓存键，此时
+// 缓存键既不等于 body 会话、也不等于改写后的头，只有客户端原值能证明它是会话默认值，
+// 因此 fork 也随父会话一起收敛，不会与父请求分叉成两个缓存前缀。
+// codexSessionDefaultPromptCacheKeys 返回「会话默认」的候选值：客户端原始会话声明，
+// 以及账号隔离后它会变成的值。命中任一候选即说明该字段不是独立语义，
+// 可以跟随最终出站会话。
+func codexSessionDefaultPromptCacheKeys(account *Account, apiKeyID int64, clientSessionID string) []string {
+	keys := []string{clientSessionID}
+	if clientSessionID != "" {
+		keys = append(keys, scopeCodexAccountIdentityValue(account, apiKeyID, "session", clientSessionID))
+	}
+	return keys
+}
+
+func isCodexSessionDefaultPromptCacheKey(key string, candidates []string) bool {
+	for _, candidate := range candidates {
+		if candidate != "" && key == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+func syncCodexBodySessionIdentity(body []byte, h http.Header, account *Account, apiKeyID int64, clientSessionID string) ([]byte, bool) {
 	if len(body) == 0 || h == nil {
 		return body, false
 	}
+	clientSessionID = strings.TrimSpace(clientSessionID)
+	bodySessionID := strings.TrimSpace(gjson.GetBytes(body, "client_metadata.session_id").String())
 	threadID := strings.TrimSpace(h.Get("thread-id"))
 	sessionID := strings.TrimSpace(h.Get("session-id"))
 	if sessionID == "" {
@@ -337,11 +366,18 @@ func syncCodexBodySessionIdentity(body []byte, h http.Header) ([]byte, bool) {
 			body, changed = next, true
 		}
 	}
-	setIfPresent("client_metadata.session_id", sessionID)
+	// fork 在自己的 client_metadata 里报新会话（如 thread/sample），此时 body 会话是
+	// 合法身份而非残留旧值，不能被出站头覆盖；只有 body 会话仍指向客户端原会话时才跟随。
+	clientDefaults := codexSessionDefaultPromptCacheKeys(account, apiKeyID, clientSessionID)
+	if bodySessionID == "" || isCodexSessionDefaultPromptCacheKey(bodySessionID, clientDefaults) {
+		setIfPresent("client_metadata.session_id", sessionID)
+	}
 	setIfPresent("client_metadata.thread_id", threadID)
 	setIfPresent("client_metadata.x-codex-window-id", windowID)
-	// prompt_cache_key 不跟随：真机它与 session 同值，但第三方客户端的缓存键是独立语义，
-	// 上游已按它做前缀缓存，改写成派生值会丢命中。
+	if key := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); key != "" &&
+		isCodexSessionDefaultPromptCacheKey(key, clientDefaults) {
+		setIfPresent("prompt_cache_key", sessionID)
+	}
 	if meta := strings.TrimSpace(h.Get("x-codex-turn-metadata")); meta != "" {
 		setIfPresent("client_metadata.x-codex-turn-metadata", meta)
 	}
@@ -369,10 +405,6 @@ func canonicalizeCodexBodyKeyOrder(body []byte) ([]byte, bool, error) {
 		return body, false, nil
 	}
 
-	type kv struct {
-		key string
-		val json.RawMessage
-	}
 	order := make([]string, 0, len(codexBodyKeyOrder))
 	values := make(map[string]json.RawMessage, len(codexBodyKeyOrder))
 	for dec.More() {
@@ -411,20 +443,20 @@ func canonicalizeCodexBodyKeyOrder(body []byte) ([]byte, bool, error) {
 	}
 
 	var buf bytes.Buffer
-	buf.WriteByte('{')
+	_ = buf.WriteByte('{')
 	for i, key := range wanted {
 		if i > 0 {
-			buf.WriteByte(',')
+			_ = buf.WriteByte(',')
 		}
 		keyJSON, err := json.Marshal(key)
 		if err != nil {
 			return body, false, err
 		}
-		buf.Write(keyJSON)
-		buf.WriteByte(':')
-		buf.Write(values[key])
+		_, _ = buf.Write(keyJSON)
+		_ = buf.WriteByte(':')
+		_, _ = buf.Write(values[key])
 	}
-	buf.WriteByte('}')
+	_ = buf.WriteByte('}')
 	return buf.Bytes(), true, nil
 }
 

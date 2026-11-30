@@ -34,7 +34,7 @@ func (s *GatewayService) FetchPinnedAnthropicModelsList(ctx context.Context, gro
 
 func (s *GatewayService) fetchAnthropicModelsList(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
 	if s.httpUpstream == nil {
-		return nil, errors.New("Anthropic model catalog HTTP client is not configured")
+		return nil, errors.New("anthropic model catalog HTTP client is not configured")
 	}
 	req, err := buildAnthropicUpstreamModelsRequest(ctx, account, s.claudeTokenProvider, s.cfg)
 	if err != nil {
@@ -97,7 +97,7 @@ func (s *GatewayService) fetchAnthropicModelPages(req *http.Request, account *Ac
 		}
 		if !listing.HasMore {
 			if len(models) == 0 {
-				return nil, errors.New("Anthropic model catalog is empty")
+				return nil, errors.New("anthropic model catalog is empty")
 			}
 			merged, err := json.Marshal(struct {
 				Data []claude.Model `json:"data"`
@@ -121,7 +121,7 @@ func (s *GatewayService) fetchAnthropicModelPages(req *http.Request, account *Ac
 		req.URL.RawQuery = query.Encode()
 		req.Header.Del("If-None-Match")
 	}
-	return nil, errors.New("Anthropic model catalog exceeded page limit")
+	return nil, errors.New("anthropic model catalog exceeded page limit")
 }
 
 func (s *GatewayService) ExpandAnthropicLongContextModels(ctx context.Context, group *Group, models []string) []string {

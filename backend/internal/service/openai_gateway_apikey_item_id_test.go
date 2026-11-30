@@ -155,7 +155,14 @@ func TestOpenAIGatewayService_SetupTokenLegacy_SanitizesAndTransforms(t *testing
 	require.Equal(t, "max", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
 	require.False(t, gjson.GetBytes(upstream.lastBody, "reasoning.mode").Exists())
 	require.False(t, gjson.GetBytes(upstream.lastBody, "input.0.id").Exists())
-	require.Len(t, gjson.GetBytes(upstream.lastBody, "input").Array(), 1)
+	// 尾部可能追加一条 `configuration_update`（reasoning 配置同步），只数真实条目。
+	items := 0
+	for _, item := range gjson.GetBytes(upstream.lastBody, "input").Array() {
+		if item.Get("type").String() != "configuration_update" {
+			items++
+		}
+	}
+	require.Equal(t, 1, items)
 }
 
 // TestOpenAIGatewayService_APIKeyPassthrough_StripsInvalidReasoningItemIDs

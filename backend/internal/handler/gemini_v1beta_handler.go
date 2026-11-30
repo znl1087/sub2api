@@ -61,17 +61,17 @@ func (h *GatewayHandler) nativeGeminiCatalogIDs(c *gin.Context) ([]string, error
 		return ids, nil
 	}
 	if upstream == nil || upstream.StatusCode != http.StatusOK {
-		return nil, errors.New("Unable to list Gemini models")
+		return nil, errors.New("unable to list Gemini models")
 	}
 	var catalog gemini.ModelsListResponse
 	if err := json.Unmarshal(upstream.Body, &catalog); err != nil || catalog.Models == nil {
-		return nil, errors.New("Unable to read Gemini models")
+		return nil, errors.New("unable to read Gemini models")
 	}
 	ids := make([]string, 0, len(catalog.Models))
 	for _, model := range catalog.Models {
 		id := strings.TrimPrefix(strings.TrimSpace(model.Name), "models/")
 		if id == "" {
-			return nil, errors.New("Unable to read Gemini model name")
+			return nil, errors.New("unable to read Gemini model name")
 		}
 		ids = append(ids, id)
 	}
@@ -81,7 +81,7 @@ func (h *GatewayHandler) nativeGeminiCatalogIDs(c *gin.Context) ([]string, error
 func (h *GatewayHandler) resolveNativeGeminiModelCatalog(c *gin.Context, forAdmission bool) (*gemini.ModelsListResponse, *service.UpstreamHTTPResult, int, error) {
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
 	if !ok || apiKey == nil {
-		return nil, nil, http.StatusUnauthorized, errors.New("Invalid API key")
+		return nil, nil, http.StatusUnauthorized, errors.New("invalid API key")
 	}
 	// 检查平台：优先使用强制平台（/antigravity 路由），否则要求 gemini 分组（composite 分组允许路由到 antigravity）
 	forcePlatform, hasForcePlatform := middleware.GetForcePlatformFromContext(c)
@@ -96,7 +96,7 @@ func (h *GatewayHandler) resolveNativeGeminiModelCatalog(c *gin.Context, forAdmi
 		return nil, nil, http.StatusBadRequest, errors.New("API key group platform is not gemini")
 	}
 	if h.geminiCompatService == nil {
-		return nil, nil, http.StatusServiceUnavailable, errors.New("Unable to list Gemini models")
+		return nil, nil, http.StatusServiceUnavailable, errors.New("unable to list Gemini models")
 	}
 
 	// 分组级模型白名单开启时过滤 models[].name（名字形如 models/xxx）。
@@ -115,7 +115,7 @@ func (h *GatewayHandler) resolveNativeGeminiModelCatalog(c *gin.Context, forAdmi
 
 	agModelIDs, err := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, forcePlatform != service.PlatformAntigravity)
 	if err != nil {
-		return nil, nil, http.StatusServiceUnavailable, errors.New("Unable to list Antigravity models")
+		return nil, nil, http.StatusServiceUnavailable, errors.New("unable to list Antigravity models")
 	}
 	agModels := make([]gemini.Model, 0, len(agModelIDs))
 	for _, id := range agModelIDs {
@@ -151,7 +151,7 @@ func (h *GatewayHandler) resolveNativeGeminiModelCatalog(c *gin.Context, forAdmi
 		if !forAdmission {
 			markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 		}
-		return nil, nil, http.StatusServiceUnavailable, fmt.Errorf("No available Gemini accounts: %w", err)
+		return nil, nil, http.StatusServiceUnavailable, fmt.Errorf("no available Gemini accounts: %w", err)
 	}
 
 	fetch := h.geminiCompatService.ForwardListModels

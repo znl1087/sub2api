@@ -1,0 +1,29 @@
+POST /v1/messages?beta=true HTTP/1.1
+Accept: application/json
+Content-Type: application/json
+User-Agent: claude-cli/2.1.332 (external, sdk-cli)
+X-Claude-Code-Session-Id: 62dbeb38-e717-4e05-997c-cd2974836675
+X-Stainless-Arch: x64
+X-Stainless-Lang: js
+X-Stainless-OS: Windows
+X-Stainless-Package-Version: 0.128.0
+X-Stainless-Retry-Count: 0
+X-Stainless-Runtime: node
+X-Stainless-Runtime-Version: v26.12.1
+X-Stainless-Timeout: 600
+anthropic-beta: claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24,thinking-binding-controls-2026-08-01,cache-diagnosis-2026-04-07
+anthropic-dangerous-direct-browser-access: true
+anthropic-dispatch-id: v2d
+anthropic-version: 2023-06-01
+x-api-key: sk-test-abc
+x-app: cli
+x-claude-1p-request-class: main
+x-claude-code-prompt-id: 4476d59b-a372-4e0f-a462-21bce25f1eb7
+x-claude-code-request-class: main
+x-claude-code-sandy-plover: []
+x-client-request-id: e5db2127-7a5d-4e9a-b6e2-36cf0d55fb16
+Connection: keep-alive
+Host: 127.0.0.1:8791
+Accept-Encoding: gzip, deflate, br, zstd
+Content-Length: 67925
+
