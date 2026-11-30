@@ -41,13 +41,28 @@ func TestBuildSafeguardsPathsFollowWindowsClient(t *testing.T) {
 		t.Fatalf("live_cwd not under client home: %s", cwd)
 	}
 	// 同源：四处路径一致
-	if ctx["git_state"].(map[string]any)["cwd"] != cwd {
+	gitState, ok := ctx["git_state"].(map[string]any)
+	if !ok {
+		t.Fatal("git_state 缺失")
+	}
+	if gitState["cwd"] != cwd {
 		t.Fatal("git_state.cwd differs from live_cwd")
 	}
-	if ctx["trusted_directories"].(map[string]any)["primary"].(map[string]any)["path"] != cwd {
+	trusted, ok := ctx["trusted_directories"].(map[string]any)
+	if !ok {
+		t.Fatal("trusted_directories 缺失")
+	}
+	primary, ok := trusted["primary"].(map[string]any)
+	if !ok {
+		t.Fatal("trusted primary 缺失")
+	}
+	if primary["path"] != cwd {
 		t.Fatal("trusted primary differs from live_cwd")
 	}
-	roots := ctx["rule_roots"].(map[string]any)
+	roots, ok := ctx["rule_roots"].(map[string]any)
+	if !ok {
+		t.Fatal("rule_roots 缺失")
+	}
 	if roots["userSettings"] != "/c/Users/neil/.claude" {
 		t.Fatalf("userSettings = %v", roots["userSettings"])
 	}

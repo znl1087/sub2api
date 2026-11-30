@@ -1249,9 +1249,11 @@ func scanBinary(r io.Reader) (*binaryInfo, error) {
 
 	if stainlessVar != "" {
 		if cur, ok := stainlessValues[stainlessVar]; !ok || !isDottedTriple(cur) {
-			if _, err := r.(io.Seeker).Seek(0, io.SeekStart); err == nil {
-				if v := findVarDefinition(bufio.NewReaderSize(r, 1<<20), stainlessVar); v != "" {
-					stainlessValues[stainlessVar] = v
+			if seeker, isSeeker := r.(io.Seeker); isSeeker {
+				if _, err := seeker.Seek(0, io.SeekStart); err == nil {
+					if v := findVarDefinition(bufio.NewReaderSize(r, 1<<20), stainlessVar); v != "" {
+						stainlessValues[stainlessVar] = v
+					}
 				}
 			}
 		}
