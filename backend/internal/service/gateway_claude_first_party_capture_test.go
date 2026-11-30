@@ -195,7 +195,11 @@ func TestFirstPartyCaptureMimicryRebuildsTheSameEnvelope(t *testing.T) {
 	// 关键是计费头在最前、身份句在第二、静态段带 scope、末块是裸断点。
 	require.GreaterOrEqual(t, len(doc.System), 4, "必须重切")
 	require.Contains(t, doc.System[0]["text"], "x-anthropic-billing-header:")
-	require.Equal(t, "global", doc.System[2]["cache_control"].(map[string]any)["scope"])
-	require.Nil(t, doc.System[len(doc.System)-1]["cache_control"].(map[string]any)["scope"])
+	static, ok := doc.System[2]["cache_control"].(map[string]any)
+	require.True(t, ok, "静态段必须带断点")
+	require.Equal(t, "global", static["scope"])
+	last, ok := doc.System[len(doc.System)-1]["cache_control"].(map[string]any)
+	require.True(t, ok, "末块必须带断点")
+	require.Nil(t, last["scope"])
 	require.NotContains(t, string(out), "cch=00000")
 }

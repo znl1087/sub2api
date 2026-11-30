@@ -151,7 +151,8 @@ func TestOneHourBreakpointWhenClientAsks(t *testing.T) {
 	}
 	// 系统断点跟着客户端要的档位走。
 	sys := systemBlocks(t, out.Body)
-	if sys[2]["cache_control"].(map[string]any)["ttl"] != "1h" {
+	control, ok := sys[2]["cache_control"].(map[string]any)
+	if !ok || control["ttl"] != "1h" {
 		t.Fatalf("系统断点必须是 1h：%v", sys[2])
 	}
 }
