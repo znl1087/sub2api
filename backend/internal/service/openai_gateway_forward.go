@@ -1588,7 +1588,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		// 不跟随会留下头/体各说一套的拼接痕迹）。compact 路径 body 有「不改写」契约，
 		// 保持原样。
 		if !isOpenAIResponsesCompactPath(c) {
-			if nextBody, changed := syncCodexBodySessionIdentity(body, req.Header); changed {
+			if nextBody, changed := syncCodexBodySessionIdentity(body, req.Header, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c)); changed {
 				body = nextBody
 				req.Body = newCodexBytesReadCloser(body)
 				req.GetBody = func() (io.ReadCloser, error) { return newCodexBytesReadCloser(body), nil }
