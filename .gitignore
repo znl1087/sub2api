@@ -149,6 +149,7 @@ docs/*
 !docs/codex-credits.md
 !docs/claude-responses-history-cache.md
 !docs/claude-first-party-envelope.md
+!docs/claude-device-id-hardening.md
 !docs/legal/
 !docs/legal/*.md
 !docs/screenshots/

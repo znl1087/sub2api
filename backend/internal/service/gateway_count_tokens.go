@@ -506,9 +506,10 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		if err == nil {
 			ctFingerprint = fp
 			if !ctEnableMPT {
-				accountUUID := account.GetExtraString("account_uuid")
-				if accountUUID != "" && fp.ClientID != "" {
-					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, fp.ClientID, fp.UserAgent); err == nil && len(newBody) > 0 {
+				accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+				deviceID := resolveAccountClaudeDeviceID(account, fp)
+				if deviceID != "" {
+					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, deviceID, fp.UserAgent); err == nil && len(newBody) > 0 {
 						body = newBody
 					}
 				}

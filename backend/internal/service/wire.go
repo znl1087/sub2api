@@ -263,6 +263,14 @@ func ProvideAccountUsageService(
 	return service
 }
 
+func ProvideIdentityService(cache IdentityCache, accountRepo AccountRepository) *IdentityService {
+	svc := NewIdentityService(cache)
+	if store, ok := accountRepo.(ClaudeDeviceIDStore); ok {
+		svc.SetDeviceIDStore(store)
+	}
+	return svc
+}
+
 func ProvideAccountTestService(
 	accountRepo AccountRepository,
 	geminiTokenProvider *GeminiTokenProvider,
@@ -275,6 +283,7 @@ func ProvideAccountTestService(
 	openAIGatewayService *OpenAIGatewayService,
 	settingService *SettingService,
 	pluginManager *PluginManager,
+	identityService *IdentityService,
 ) *AccountTestService {
 	service := NewAccountTestService(
 		accountRepo,
@@ -290,6 +299,7 @@ func ProvideAccountTestService(
 	service.SetOpenAIGatewayService(openAIGatewayService)
 	service.SetSettingService(settingService)
 	service.SetPluginManager(pluginManager)
+	service.SetIdentityService(identityService)
 	return service
 }
 
@@ -973,7 +983,7 @@ var ProviderSet = wire.NewSet(
 	ProvideUserMessageQueueService,
 	NewUsageRecordWorkerPool,
 	ProvideSchedulerSnapshotService,
-	NewIdentityService,
+	ProvideIdentityService,
 	NewCRSSyncService,
 	ProvideUpdateService,
 	ProvideTokenRefreshService,

@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -39,6 +40,9 @@ func (c *identityCache) GetFingerprint(ctx context.Context, accountID int64) (*s
 	key := fingerprintKey(accountID)
 	val, err := c.rdb.Get(ctx, key).Result()
 	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, fmt.Errorf("%w: %w", service.ErrIdentityCacheMiss, err)
+		}
 		return nil, err
 	}
 	var fp service.Fingerprint
@@ -55,6 +59,15 @@ func (c *identityCache) SetFingerprint(ctx context.Context, accountID int64, fp 
 		return err
 	}
 	return c.rdb.Set(ctx, key, val, fingerprintTTL).Err()
+}
+
+func (c *identityCache) SetFingerprintNX(ctx context.Context, accountID int64, fp *service.Fingerprint) (bool, error) {
+	key := fingerprintKey(accountID)
+	val, err := json.Marshal(fp)
+	if err != nil {
+		return false, err
+	}
+	return c.rdb.SetNX(ctx, key, val, fingerprintTTL).Result()
 }
 
 func (c *identityCache) GetMaskedSessionID(ctx context.Context, accountID int64) (string, error) {

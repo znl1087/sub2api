@@ -102,13 +102,13 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 				fingerprint = fp
 			}
 
-			// 2. 重写metadata.user_id（需要指纹中的ClientID和账号的account_uuid）
-			// 如果启用了会话ID伪装，会在重写后替换 session 部分为固定值
+			// 2. 重写metadata.user_id（统一账号级 device_id，支持 account_uuid 为空、非标准 user_id 归一化与会话ID伪装）
 			// 当 metadata 透传开启时跳过重写
 			if !enableMPT {
-				accountUUID := account.GetExtraString("account_uuid")
-				if accountUUID != "" && fp.ClientID != "" {
-					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, fp.ClientID, fp.UserAgent); err == nil && len(newBody) > 0 {
+				accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+				deviceID := resolveAccountClaudeDeviceID(account, fp)
+				if deviceID != "" {
+					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, deviceID, fp.UserAgent); err == nil && len(newBody) > 0 {
 						body = newBody
 					}
 				}

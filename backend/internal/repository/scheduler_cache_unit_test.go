@@ -328,6 +328,28 @@ func TestBuildSchedulerMetadataAccount_KeepsOpenAIWSFlags(t *testing.T) {
 	require.Nil(t, got.Extra["unused_large_field"])
 }
 
+func TestBuildSchedulerMetadataAccount_KeepsClaudeDeviceIDKeys(t *testing.T) {
+	deviceID := strings.Repeat("ab", 32)
+	account := service.Account{
+		ID:       44,
+		Platform: service.PlatformAnthropic,
+		Type:     service.AccountTypeOAuth,
+		Extra: map[string]any{
+			service.ClaudeDeviceIDExtraKey: deviceID,
+			"claude_user_id":               "legacy-user-id",
+			"anthropic_user_id":            "legacy-anthropic-id",
+			"unused_large_field":           "drop-me",
+		},
+	}
+
+	got := buildSchedulerMetadataAccount(account)
+
+	require.Equal(t, deviceID, got.Extra[service.ClaudeDeviceIDExtraKey])
+	require.Equal(t, "legacy-user-id", got.Extra["claude_user_id"])
+	require.Equal(t, "legacy-anthropic-id", got.Extra["anthropic_user_id"])
+	require.Nil(t, got.Extra["unused_large_field"])
+}
+
 func TestBuildSchedulerMetadataAccount_KeepsGrokMediaEligibility(t *testing.T) {
 	t.Run("explicit override", func(t *testing.T) {
 		account := service.Account{

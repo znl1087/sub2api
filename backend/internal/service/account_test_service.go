@@ -152,6 +152,7 @@ type AccountTestService struct {
 	modelMetadataRegistryAt   time.Time
 	pluginManager             *PluginManager
 	openaiGatewayService      *OpenAIGatewayService
+	identityService           *IdentityService
 	agentIdentityTaskMu       sync.Mutex
 	agentIdentityWS           agentIdentityWSConnectionInvalidator
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
@@ -174,6 +175,12 @@ func (s *AccountTestService) SetPluginManager(pluginManager *PluginManager) {
 func (s *AccountTestService) SetOpenAIGatewayService(gateway *OpenAIGatewayService) {
 	if s != nil {
 		s.openaiGatewayService = gateway
+	}
+}
+
+func (s *AccountTestService) SetIdentityService(identityService *IdentityService) {
+	if s != nil {
+		s.identityService = identityService
 	}
 }
 
@@ -566,12 +573,56 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	// Create Claude Code style payload (same for all account types)
+	// Create Claude Code style payload
 	payload, err := createTestPayload(testModelID)
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create test payload")
 	}
+
+	// OAuth/SetupToken 账号测活复用账号统一指纹、持久化 device_id、account_uuid 及会话伪装链路，
+	// 避免每次测活随机生成全新 device_id 与全局默认头。
+	var oauthFP *Fingerprint
+	if account.IsOAuth() {
+		if s.identityService != nil {
+			if gotFP, fpErr := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, http.Header{}); fpErr == nil && gotFP != nil {
+				oauthFP = gotFP
+			}
+		}
+		accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+		deviceID := resolveAccountClaudeDeviceID(account, oauthFP)
+		fingerprintUA := ""
+		if oauthFP != nil && oauthFP.UserAgent != "" {
+			fingerprintUA = oauthFP.UserAgent
+		} else {
+			fingerprintUA = account.ClaudeVersionProfile().UserAgent()
+		}
+		if fingerprintUA == "" {
+			fingerprintUA = claude.DefaultHeaders()["User-Agent"]
+		}
+		if s.identityService == nil && deviceID != "" {
+			payload["metadata"] = map[string]string{
+				"user_id": FormatMetadataUserID(deviceID, accountUUID, uuid.New().String(), ExtractCLIVersion(fingerprintUA)),
+			}
+		}
+	}
+
 	payloadBytes, _ := json.Marshal(payload)
+
+	if account.IsOAuth() && s.identityService != nil {
+		accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+		deviceID := resolveAccountClaudeDeviceID(account, oauthFP)
+		fingerprintUA := ""
+		if oauthFP != nil && oauthFP.UserAgent != "" {
+			fingerprintUA = oauthFP.UserAgent
+		} else {
+			fingerprintUA = account.ClaudeVersionProfile().UserAgent()
+		}
+		if deviceID != "" {
+			if rewritten, rwErr := s.identityService.RewriteUserIDWithMasking(ctx, payloadBytes, account, accountUUID, deviceID, fingerprintUA); rwErr == nil && len(rewritten) > 0 {
+				payloadBytes = rewritten
+			}
+		}
+	}
 
 	// Send test_start event
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
@@ -590,10 +641,18 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		req.Header.Set(key, value)
 	}
 
-	// Set authentication header
+	// Set authentication header and OAuth account fingerprint
 	if account.IsOAuth() {
+		if oauthFP != nil && s.identityService != nil {
+			s.identityService.ApplyFingerprint(req, oauthFP)
+		}
 		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
 		req.Header.Set("Authorization", "Bearer "+authToken)
+		if uid := gjson.GetBytes(payloadBytes, "metadata.user_id").String(); uid != "" {
+			if parsed := ParseMetadataUserID(uid); parsed != nil {
+				setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
+			}
+		}
 	} else {
 		req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
 		// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer，
