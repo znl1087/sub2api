@@ -16,7 +16,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -30,7 +29,6 @@ type hardeningIdentityCache struct {
 	setCalls        int
 	setNXCalls      int
 	forceSetNXFalse bool
-	enableNX        bool
 }
 
 func newHardeningIdentityCache() *hardeningIdentityCache {
@@ -48,7 +46,7 @@ func (c *hardeningIdentityCache) GetFingerprint(_ context.Context, accountID int
 	}
 	fp, ok := c.fingerprints[accountID]
 	if !ok || fp == nil {
-		return nil, redis.Nil
+		return nil, ErrIdentityCacheMiss
 	}
 	clone := *fp
 	return &clone, nil

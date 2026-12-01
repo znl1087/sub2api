@@ -16,7 +16,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/redis/go-redis/v9"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"golang.org/x/sync/singleflight"
@@ -185,7 +184,7 @@ type Fingerprint struct {
 	StainlessArch           string
 	StainlessRuntime        string
 	StainlessRuntimeVersion string
-	UpdatedAt               int64 `json:",omitempty"`           // Unix timestamp，用于判断是否需要续期TTL
+	UpdatedAt               int64 `json:",omitempty"`                    // Unix timestamp，用于判断是否需要续期TTL
 	DeviceIDPersisted       bool  `json:"device_id_persisted,omitempty"` // 标记 ClientID 已回填/持久化到 DB accounts.extra['claude_device_id']
 }
 
@@ -298,8 +297,15 @@ func (s *IdentityService) GetOrCreateFingerprintForAccount(ctx context.Context, 
 	return s.getOrCreateFingerprint(ctx, account, account.ID, account.ClaudeVersionProfile(), headers)
 }
 
+// ErrIdentityCacheMiss signals that no fingerprint entry exists in IdentityCache
+// (e.g. Redis redis.Nil), distinct from transient cache/network failures.
+var ErrIdentityCacheMiss = errors.New("identity cache miss")
+
 func isIdentityCacheMiss(cached *Fingerprint, err error) bool {
-	return (err == nil && cached == nil) || errors.Is(err, redis.Nil)
+	if err == nil {
+		return cached == nil
+	}
+	return errors.Is(err, ErrIdentityCacheMiss) || err.Error() == "redis: nil"
 }
 
 // getOrCreateFingerprint 获取或创建账号的指纹：
@@ -365,7 +371,11 @@ func (s *IdentityService) getOrCreateFingerprint(ctx context.Context, account *A
 	if err != nil {
 		return nil, err
 	}
-	return cloneFingerprint(res.(*Fingerprint)), nil
+	fp, ok := res.(*Fingerprint)
+	if !ok {
+		return nil, errors.New("unexpected fingerprint flight result type")
+	}
+	return cloneFingerprint(fp), nil
 }
 
 func (s *IdentityService) getOrCreateFingerprintSlow(

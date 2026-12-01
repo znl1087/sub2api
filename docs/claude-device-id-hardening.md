@@ -54,9 +54,10 @@
    - `github.com/Wei-Shaw/sub2api/cmd/server` (`ok`, `0.215s`)
    - `-tags unit` service 回归 (`ok`, `0.549s`)
 
-3. **静态检查与二进制编译（含 Wire 装配验证）**：
+3. **静态检查、Lint 与二进制编译（含 Wire 装配验证）**：
    ```sh
    go vet ./...
+   golangci-lint run --new-from-rev=origin/master ./...
    go build ./cmd/server
    ```
-   结果：均退出码 `0`，无告警无错误。
+   结果：均退出码 `0`（`golangci-lint` `0 issues.`），无告警无错误。

@@ -1233,7 +1233,7 @@ func CanonicalClaudeDeviceID(raw string) (string, bool) {
 	}
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return "", false
 		}
 	}
@@ -1253,8 +1253,8 @@ func (a *Account) GetClaudeDeviceID() string {
 }
 
 // GetPersistedClaudeDeviceID returns the account's canonical persisted device_id:
-//   1. accounts.extra["claude_device_id"] (canonical 64-char lowercase hex)
-//   2. legacy claude_user_id / anthropic_user_id (normalized to lowercase if 64-char hex)
+//  1. accounts.extra["claude_device_id"] (canonical 64-char lowercase hex)
+//  2. legacy claude_user_id / anthropic_user_id (normalized to lowercase if 64-char hex)
 func (a *Account) GetPersistedClaudeDeviceID() string {
 	if a == nil {
 		return ""
