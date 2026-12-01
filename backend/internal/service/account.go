@@ -1218,6 +1218,90 @@ func (a *Account) GetExtraString(key string) string {
 	return ""
 }
 
+const (
+	// ClaudeDeviceIDExtraKey stores the system-managed canonical 64-char lowercase hex
+	// device_id persisted in accounts.extra for Claude OAuth / SetupToken accounts.
+	ClaudeDeviceIDExtraKey = "claude_device_id"
+)
+
+// CanonicalClaudeDeviceID validates and normalizes a 64-char hex Claude device_id
+// into lowercase canonical form.
+func CanonicalClaudeDeviceID(raw string) (string, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if len(trimmed) != 64 {
+		return "", false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", false
+		}
+	}
+	return trimmed, true
+}
+
+// GetClaudeDeviceID returns the persisted canonical 64-char lowercase hex device_id
+// from accounts.extra["claude_device_id"], or "" if absent/invalid.
+func (a *Account) GetClaudeDeviceID() string {
+	if a == nil {
+		return ""
+	}
+	if canonical, ok := CanonicalClaudeDeviceID(a.GetExtraString(ClaudeDeviceIDExtraKey)); ok {
+		return canonical
+	}
+	return ""
+}
+
+// GetPersistedClaudeDeviceID returns the account's canonical persisted device_id:
+//   1. accounts.extra["claude_device_id"] (canonical 64-char lowercase hex)
+//   2. legacy claude_user_id / anthropic_user_id (normalized to lowercase if 64-char hex)
+func (a *Account) GetPersistedClaudeDeviceID() string {
+	if a == nil {
+		return ""
+	}
+	if id := a.GetClaudeDeviceID(); id != "" {
+		return id
+	}
+	if legacy := a.GetClaudeUserID(); legacy != "" {
+		if canonical, ok := CanonicalClaudeDeviceID(legacy); ok {
+			return canonical
+		}
+		return legacy
+	}
+	return ""
+}
+
+func stripClaudeDeviceIDFromExtra(extra map[string]any) map[string]any {
+	if extra == nil {
+		return nil
+	}
+	if _, exists := extra[ClaudeDeviceIDExtraKey]; !exists {
+		return extra
+	}
+	stripped := make(map[string]any, len(extra)-1)
+	for key, value := range extra {
+		if key == ClaudeDeviceIDExtraKey {
+			continue
+		}
+		stripped[key] = value
+	}
+	return stripped
+}
+
+func preserveClaudeDeviceIDForUpdate(account *Account, extra map[string]any) map[string]any {
+	prepared := stripClaudeDeviceIDFromExtra(extra)
+	if account == nil {
+		return prepared
+	}
+	if persisted := account.GetClaudeDeviceID(); persisted != "" {
+		if prepared == nil {
+			prepared = make(map[string]any, 1)
+		}
+		prepared[ClaudeDeviceIDExtraKey] = persisted
+	}
+	return prepared
+}
+
 func (a *Account) GetClaudeUserID() string {
 	if v := strings.TrimSpace(a.GetExtraString("claude_user_id")); v != "" {
 		return v

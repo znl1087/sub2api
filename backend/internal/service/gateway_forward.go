@@ -274,11 +274,14 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			normalizeOpts := claudeOAuthNormalizeOptions{
 				clientOS: c.Request.Header.Get("X-Stainless-OS"),
 			}
-			if s.identityService != nil && c != nil {
+			if s.identityService != nil && c != nil && c.Request != nil {
 				fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, c.Request.Header)
 				if err == nil && fp != nil {
 					// metadata 透传开启时跳过 metadata 注入
-					_, mimicMPT, _ := s.settingService.GetGatewayForwardingSettings(ctx)
+					mimicMPT := false
+					if s.settingService != nil {
+						_, mimicMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
+					}
 					if !mimicMPT {
 						if metadataUserID := s.buildOAuthMetadataUserID(parsed, account, fp); metadataUserID != "" {
 							normalizeOpts.injectMetadata = true

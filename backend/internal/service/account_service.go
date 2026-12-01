@@ -246,7 +246,7 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 		Platform:    req.Platform,
 		Type:        req.Type,
 		Credentials: SanitizeStoredCredentials(req.Platform, req.Credentials),
-		Extra:       prepareCodexFingerprintExtraForCreate(req.Platform, req.Type, req.Extra),
+		Extra:       stripClaudeDeviceIDFromExtra(prepareCodexFingerprintExtraForCreate(req.Platform, req.Type, req.Extra)),
 		ProxyID:     req.ProxyID,
 		Concurrency: req.Concurrency,
 		Priority:    req.Priority,
@@ -349,9 +349,9 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 		delete(extra, OllamaCloudUsageSessionExtraKey)
 		delete(extra, OllamaCloudUsageAutoRefreshExtraKey)
 		delete(extra, OllamaCloudUsageSnapshotExtraKey)
-		account.Extra = prepareCodexFingerprintExtraForUpdate(account, extra)
+		account.Extra = preserveClaudeDeviceIDForUpdate(account, prepareCodexFingerprintExtraForUpdate(account, extra))
 	} else {
-		account.Extra = prepareCodexFingerprintExtraForUpdate(account, account.Extra)
+		account.Extra = preserveClaudeDeviceIDForUpdate(account, prepareCodexFingerprintExtraForUpdate(account, account.Extra))
 	}
 
 	if req.ProxyID != nil {

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -15,8 +16,10 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/redis/go-redis/v9"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"golang.org/x/sync/singleflight"
 )
 
 // 预编译正则表达式（避免每次调用重新编译）
@@ -182,7 +185,16 @@ type Fingerprint struct {
 	StainlessArch           string
 	StainlessRuntime        string
 	StainlessRuntimeVersion string
-	UpdatedAt               int64 `json:",omitempty"` // Unix timestamp，用于判断是否需要续期TTL
+	UpdatedAt               int64 `json:",omitempty"`           // Unix timestamp，用于判断是否需要续期TTL
+	DeviceIDPersisted       bool  `json:"device_id_persisted,omitempty"` // 标记 ClientID 已回填/持久化到 DB accounts.extra['claude_device_id']
+}
+
+func cloneFingerprint(fp *Fingerprint) *Fingerprint {
+	if fp == nil {
+		return nil
+	}
+	clone := *fp
+	return &clone
 }
 
 // IdentityCache defines cache operations for identity service
@@ -198,9 +210,26 @@ type IdentityCache interface {
 	SetMaskedSessionID(ctx context.Context, accountID int64, sessionID string) error
 }
 
+// fingerprintNXCache is an optional extension implemented by Redis IdentityCache
+// to support atomic cold-start SET NX across multiple instances.
+type fingerprintNXCache interface {
+	SetFingerprintNX(ctx context.Context, accountID int64, fp *Fingerprint) (bool, error)
+}
+
+// ClaudeDeviceIDStore persists and reads the canonical per-account Claude device_id
+// in Postgres accounts.extra['claude_device_id'].
+type ClaudeDeviceIDStore interface {
+	GetClaudeDeviceID(ctx context.Context, accountID int64) (string, error)
+	EnsureClaudeDeviceID(ctx context.Context, accountID int64, candidate string) (string, error)
+}
+
+const identityFlightTimeout = 10 * time.Second
+
 // IdentityService 管理OAuth账号的请求身份指纹
 type IdentityService struct {
-	cache IdentityCache
+	cache         IdentityCache
+	deviceIDStore ClaudeDeviceIDStore
+	fpFlight      singleflight.Group
 }
 
 // NewIdentityService 创建新的IdentityService
@@ -208,10 +237,54 @@ func NewIdentityService(cache IdentityCache) *IdentityService {
 	return &IdentityService{cache: cache}
 }
 
+// SetDeviceIDStore injects the durable Postgres store for per-account Claude device_id.
+func (s *IdentityService) SetDeviceIDStore(store ClaudeDeviceIDStore) {
+	if s != nil {
+		s.deviceIDStore = store
+	}
+}
+
+// deriveDeterministicClaudeDeviceID derives a stable 64-char lowercase hex device_id
+// from accountID as a fault-tolerance fallback when Redis/DB are unavailable, preventing
+// per-request random device_id drift during outages.
+func deriveDeterministicClaudeDeviceID(accountID int64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("sub2api:claude-device-id:v1:%d", accountID)))
+	return hex.EncodeToString(sum[:])
+}
+
+// resolveAccountClaudeDeviceID returns the single canonical device_id for a Claude
+// OAuth/SetupToken account across Stage A (metadata injection), Stage B (metadata rewrite),
+// and admin connectivity tests.
+//
+// Priority:
+//  1. Account persisted canonical claude_device_id (accounts.extra['claude_device_id'])
+//  2. Legacy explicit claude_user_id / anthropic_user_id
+//  3. Fingerprint ClientID (from IdentityService DB/Redis)
+//  4. Deterministic sha256 fallback derived from account.ID (when accountID > 0)
+func resolveAccountClaudeDeviceID(account *Account, fp *Fingerprint) string {
+	if account != nil {
+		if id := account.GetPersistedClaudeDeviceID(); id != "" {
+			return id
+		}
+	}
+	if fp != nil {
+		if id := strings.TrimSpace(fp.ClientID); id != "" {
+			if canonical, ok := CanonicalClaudeDeviceID(id); ok {
+				return canonical
+			}
+			return id
+		}
+	}
+	if account != nil && account.ID > 0 {
+		return deriveDeterministicClaudeDeviceID(account.ID)
+	}
+	return generateClientID()
+}
+
 // GetOrCreateFingerprint 获取或创建账号的指纹（全局生效版本）。
 // 无账号上下文时走这里；生产热路径用 GetOrCreateFingerprintForAccount。
 func (s *IdentityService) GetOrCreateFingerprint(ctx context.Context, accountID int64, headers http.Header) (*Fingerprint, error) {
-	return s.getOrCreateFingerprint(ctx, accountID, claude.BuildVersionProfile(claude.EffectiveCLIVersion()), headers)
+	return s.getOrCreateFingerprint(ctx, nil, accountID, claude.BuildVersionProfile(claude.EffectiveCLIVersion()), headers)
 }
 
 // GetOrCreateFingerprintForAccount 按账号绑定的客户端版本维护指纹。
@@ -222,120 +295,353 @@ func (s *IdentityService) GetOrCreateFingerprintForAccount(ctx context.Context, 
 	if account == nil {
 		return s.GetOrCreateFingerprint(ctx, 0, headers)
 	}
-	return s.getOrCreateFingerprint(ctx, account.ID, account.ClaudeVersionProfile(), headers)
+	return s.getOrCreateFingerprint(ctx, account, account.ID, account.ClaudeVersionProfile(), headers)
 }
 
-// getOrCreateFingerprint 获取或创建账号的指纹
-// 如果缓存存在，检测user-agent版本，新版本则更新
-// 如果缓存不存在，生成随机ClientID并从请求头创建指纹，然后缓存
-func (s *IdentityService) getOrCreateFingerprint(ctx context.Context, accountID int64, profile claude.VersionProfile, headers http.Header) (*Fingerprint, error) {
-	// 入口统一校验：创建与升级两条路径共用，任一路径漏掉都会让畸形 UA 被持久化。
-	clientUA := strings.TrimSpace(headers.Get("User-Agent"))
-	uaAcceptable := isAcceptableFingerprintUserAgent(clientUA)
+func isIdentityCacheMiss(cached *Fingerprint, err error) bool {
+	return (err == nil && cached == nil) || errors.Is(err, redis.Nil)
+}
 
-	// 尝试从缓存获取指纹
-	cached, err := s.cache.GetFingerprint(ctx, accountID)
-	if err == nil && cached != nil {
-		needWrite := false
-
-		// 只在真正阻止了一次写入时记录，便于定位污染源，同时避免被毒化客户端的
-		// 高频重试刷屏（无重置头的 429 会落到 5 秒兜底冷却，重试相当密集）。
-		if !uaAcceptable && clientUA != "" && isNewerVersion(clientUA, cached.UserAgent) {
-			logger.LegacyPrintf("service.identity",
-				"Rejected fingerprint user-agent for account %d: %q (malformed or implausible version)",
-				accountID, clientUA)
-		}
-
-		if !isAcceptableFingerprintUserAgent(cached.UserAgent) {
-			// 自愈：缓存中已是畸形/哨兵 UA（本次加固之前写入的）。指纹在活跃账号上
-			// 懒续期后近乎永不过期，且系统内没有重置入口——不在读取时纠正，存量被
-			// 毒化的账号就只能靠手工删 Redis 键恢复。
-			poisoned := cached.UserAgent
-			if uaAcceptable {
-				mergeHeadersIntoFingerprint(cached, headers)
+// getOrCreateFingerprint 获取或创建账号的指纹：
+//   - 优先使用 DB accounts.extra['claude_device_id'] 与兼容字段作为唯一事实来源；
+//   - 存量账号 DB 无持久化值但 Redis 已有合法 64 位 hex ClientID 时，沿用并原子回填到 DB（零漂移）；
+//   - 冷启动或需回填时按 accountID 走 singleflight + DB 条件写入 + Redis SET NX，杜绝并发漂移；
+//   - Redis 读故障（非 redis.Nil）时绝不随机生成，优先读 DB，退化为按 accountID 确定性派生。
+func (s *IdentityService) getOrCreateFingerprint(ctx context.Context, account *Account, accountID int64, profile claude.VersionProfile, headers http.Header) (*Fingerprint, error) {
+	persistedID := ""
+	hasPersistedDBKey := false
+	if account != nil {
+		if dbID := account.GetClaudeDeviceID(); dbID != "" {
+			persistedID = dbID
+			hasPersistedDBKey = true
+		} else if legacyID := account.GetClaudeUserID(); legacyID != "" {
+			if canonical, ok := CanonicalClaudeDeviceID(legacyID); ok {
+				persistedID = canonical
 			} else {
-				cached.UserAgent = profile.UserAgent()
-			}
-			needWrite = true
-			logger.LegacyPrintf("service.identity",
-				"Replaced malformed cached fingerprint for account %d: %q -> %q",
-				accountID, poisoned, cached.UserAgent)
-		} else if uaAcceptable && isClaudeCLIUserAgent(clientUA) && !isClaudeCLIUserAgent(cached.UserAgent) {
-			// 缓存里的身份不是 claude-cli（首次请求来自 curl / SDK 探针，形态合法所以
-			// 不会被上面的自愈逻辑拦下），而当前客户端是真 CLI：整体换成客户端的。
-			// 否则账号会永久用 curl/x.y 的 UA 和 SDK 默认 stainless 值出站。
-			mergeHeadersIntoFingerprint(cached, headers)
-			needWrite = true
-			logger.LegacyPrintf("service.identity",
-				"Replaced non-CLI cached fingerprint for account %d: %q -> %q", accountID, cached.UserAgent, clientUA)
-		} else {
-			// 客户端送来更新版本时的常规升级：merge 语义 — 仅更新请求中实际携带的字段，
-			// 保留缓存值，避免缺失的头被硬编码默认值覆盖（如新 CLI 版本 + 旧 SDK 默认值的不一致）
-			if uaAcceptable && isNewerVersion(clientUA, cached.UserAgent) {
-				mergeHeadersIntoFingerprint(cached, headers)
-				needWrite = true
-				logger.LegacyPrintf("service.identity", "Updated fingerprint for account %d: %s (merge update)", accountID, clientUA)
-			}
-
-		}
-
-		// 版本钉住（pin）：heal 与 healthy 两条缓存命中路径共同的后置条件，作用在
-		// 上面的客户端常规升级之后、把结果覆盖掉。账号绑定的版本是唯一事实来源：
-		// UA 版本段、X-Stainless-* 必须与 billing cc_version / beta 集合 / TLS 握手
-		// 同源，否则"UA 说 2.1.311、cc_version 说 2.1.26x"就是拼接痕迹。
-		//
-		// 与 floor 的关系：floor 只保证不低于全局版本，pin 精确到账号版本，可升可降。
-		// 自愈路径同样必须经过——畸形缓存 + 合法但版本不符的客户端 UA 首次读取就要
-		// 钉到账号版本，不能先落库一个别人的版本、等下一次读取才纠正。
-		if pinnedUA, changed := pinUserAgentVersion(cached.UserAgent, profile.Version); changed {
-			logger.LegacyPrintf("service.identity",
-				"Pinned cached fingerprint claude-cli version for account %d: %s -> %s", accountID, cached.UserAgent, pinnedUA)
-			cached.UserAgent = pinnedUA
-			needWrite = true
-			// 只有 UA 被抬升时才强制换 stainless：客户端版本太低，它带的 SDK 值已不可信。
-			// UA 已不低于账号版本时保留 merge 后的值（那是客户端真机的真实值）。
-			if profile.StainlessPackageVersion != "" && cached.StainlessPackageVersion != profile.StainlessPackageVersion {
-				cached.StainlessPackageVersion = profile.StainlessPackageVersion
-			}
-			if profile.StainlessRuntimeVersion != "" && cached.StainlessRuntimeVersion != profile.StainlessRuntimeVersion {
-				cached.StainlessRuntimeVersion = profile.StainlessRuntimeVersion
+				persistedID = legacyID
 			}
 		}
-
-		if !needWrite && time.Since(time.Unix(cached.UpdatedAt, 0)) > 24*time.Hour {
-			// 距上次写入超过24小时，续期TTL
-			needWrite = true
-		}
-
-		if needWrite {
-			cached.UpdatedAt = time.Now().Unix()
-			if err := s.cache.SetFingerprint(ctx, accountID, cached); err != nil {
-				logger.LegacyPrintf("service.identity", "Warning: failed to refresh fingerprint for account %d: %v", accountID, err)
-			}
-		}
-		return cached, nil
 	}
 
-	// 缓存不存在或解析失败，创建新指纹。首次创建同样是持久化写入，
-	// 畸形 UA 在这里落库后就成了账号的长期身份，必须同样拒绝。
-	if !uaAcceptable && clientUA != "" {
+	needsBackfillForCacheHit := func(cached *Fingerprint) bool {
+		if s.deviceIDStore == nil || accountID <= 0 || cached == nil {
+			return false
+		}
+		if hasPersistedDBKey || cached.DeviceIDPersisted {
+			return false
+		}
+		if persistedID != "" {
+			_, isCanonical := CanonicalClaudeDeviceID(persistedID)
+			return isCanonical
+		}
+		return true
+	}
+
+	// 快速路径：Redis 命中、无需 DB 回填且 ClientID 非空时直接完成校验与返回，不进入 singleflight。
+	if s.cache != nil {
+		cached, err := s.cache.GetFingerprint(ctx, accountID)
+		if err == nil && cached != nil && !needsBackfillForCacheHit(cached) && strings.TrimSpace(cached.ClientID) != "" {
+			needWrite := false
+			if persistedID != "" && cached.ClientID != persistedID {
+				cached.ClientID = persistedID
+				needWrite = true
+			} else if persistedID == "" {
+				if canonical, ok := CanonicalClaudeDeviceID(cached.ClientID); ok && cached.ClientID != canonical {
+					cached.ClientID = canonical
+					needWrite = true
+				}
+			}
+			return s.finalizeCachedFingerprint(ctx, accountID, cached, profile, headers, needWrite), nil
+		}
+	}
+
+	// 慢路径（冷启动、DB 回填、Redis 故障）：按 accountID 走 singleflight 合并并发操作。
+	flightKey := strconv.FormatInt(accountID, 10)
+	res, err, _ := s.fpFlight.Do(flightKey, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), identityFlightTimeout)
+		defer cancel()
+		return s.getOrCreateFingerprintSlow(sfCtx, accountID, persistedID, hasPersistedDBKey, profile, headers)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cloneFingerprint(res.(*Fingerprint)), nil
+}
+
+func (s *IdentityService) getOrCreateFingerprintSlow(
+	ctx context.Context,
+	accountID int64,
+	persistedID string,
+	hasPersistedDBKey bool,
+	profile claude.VersionProfile,
+	headers http.Header,
+) (*Fingerprint, error) {
+	var (
+		cached *Fingerprint
+		err    error
+	)
+	if s.cache != nil {
+		cached, err = s.cache.GetFingerprint(ctx, accountID)
+	} else {
+		err = errors.New("identity cache is nil")
+	}
+
+	// 分支 A：Redis 命中（含需要 DB 回填或 ClientID 修复的场景）
+	if err == nil && cached != nil {
+		needWrite := false
+		if persistedID != "" {
+			targetID := persistedID
+			if !hasPersistedDBKey && !cached.DeviceIDPersisted && s.deviceIDStore != nil && accountID > 0 {
+				if canonical, ok := CanonicalClaudeDeviceID(persistedID); ok {
+					if ensured, dbErr := s.deviceIDStore.EnsureClaudeDeviceID(ctx, accountID, canonical); dbErr == nil && ensured != "" {
+						targetID = ensured
+						cached.DeviceIDPersisted = true
+						needWrite = true
+					} else if dbErr != nil {
+						logger.LegacyPrintf("service.identity", "Warning: failed to backfill legacy device_id to DB for account %d: %v", accountID, dbErr)
+					}
+				}
+			}
+			if cached.ClientID != targetID {
+				cached.ClientID = targetID
+				needWrite = true
+			}
+		} else {
+			if canonical, ok := CanonicalClaudeDeviceID(cached.ClientID); ok {
+				if cached.ClientID != canonical {
+					cached.ClientID = canonical
+					needWrite = true
+				}
+				// 存量线上零漂移回填：沿用 Redis 中已有的合法 64 位 hex ClientID 并原子回填到 DB。
+				if s.deviceIDStore != nil && accountID > 0 && !cached.DeviceIDPersisted {
+					if ensured, dbErr := s.deviceIDStore.EnsureClaudeDeviceID(ctx, accountID, canonical); dbErr == nil && ensured != "" {
+						if cached.ClientID != ensured {
+							cached.ClientID = ensured
+						}
+						cached.DeviceIDPersisted = true
+						needWrite = true
+						logger.LegacyPrintf("service.identity", "Backfilled claude_device_id to DB for account %d: %s", accountID, ensured)
+					} else if dbErr != nil {
+						logger.LegacyPrintf("service.identity", "Warning: failed to backfill claude_device_id to DB for account %d: %v", accountID, dbErr)
+					}
+				}
+			} else if strings.TrimSpace(cached.ClientID) == "" || (s.deviceIDStore != nil && accountID > 0) {
+				// Redis 中 ClientID 为空或非 64 位 hex（且启用了 DB 持久化）时，通过 DB 原子补齐标准值。
+				candidate := generateClientID()
+				if s.deviceIDStore != nil && accountID > 0 {
+					if ensured, dbErr := s.deviceIDStore.EnsureClaudeDeviceID(ctx, accountID, candidate); dbErr == nil && ensured != "" {
+						cached.ClientID = ensured
+						cached.DeviceIDPersisted = true
+						needWrite = true
+					} else {
+						logger.LegacyPrintf("service.identity", "Warning: failed to ensure claude_device_id in DB for account %d: %v", accountID, dbErr)
+						cached.ClientID = deriveDeterministicClaudeDeviceID(accountID)
+						return s.finalizeCachedFingerprintWithoutCacheWrite(accountID, cached, profile, headers), nil
+					}
+				} else {
+					cached.ClientID = candidate
+					needWrite = true
+				}
+			}
+		}
+		return s.finalizeCachedFingerprint(ctx, accountID, cached, profile, headers, needWrite), nil
+	}
+
+	// 分支 C：Redis 真实错误（非 redis.Nil）—— 严禁随机生成 ClientID，也严禁把降级值写库或写脏缓存。
+	if !isIdentityCacheMiss(cached, err) {
+		logger.LegacyPrintf("service.identity", "Warning: failed to get fingerprint from cache for account %d: %v", accountID, err)
+		fp := s.createFingerprintFromHeaders(headers, profile)
+		switch {
+		case persistedID != "":
+			fp.ClientID = persistedID
+		case s.deviceIDStore != nil && accountID > 0:
+			if dbID, dbErr := s.deviceIDStore.GetClaudeDeviceID(ctx, accountID); dbErr == nil && dbID != "" {
+				fp.ClientID = dbID
+			} else {
+				if dbErr != nil {
+					logger.LegacyPrintf("service.identity", "Warning: failed to read claude_device_id from DB during cache outage for account %d: %v", accountID, dbErr)
+				}
+				fp.ClientID = deriveDeterministicClaudeDeviceID(accountID)
+			}
+		default:
+			fp.ClientID = deriveDeterministicClaudeDeviceID(accountID)
+		}
+		fp.UpdatedAt = time.Now().Unix()
+		return fp, nil
+	}
+
+	// 分支 B：Redis 未命中（redis.Nil / 空），创建新指纹并持久化 device_id。
+	clientUA := strings.TrimSpace(headers.Get("User-Agent"))
+	if !isAcceptableFingerprintUserAgent(clientUA) && clientUA != "" {
 		logger.LegacyPrintf("service.identity",
 			"Rejected fingerprint user-agent for account %d: %q (malformed or implausible version)",
 			accountID, clientUA)
 	}
 	fp := s.createFingerprintFromHeaders(headers, profile)
 
-	// 生成随机ClientID
-	fp.ClientID = generateClientID()
+	dbFallbackDegraded := false
+	switch {
+	case persistedID != "":
+		fp.ClientID = persistedID
+		if hasPersistedDBKey {
+			fp.DeviceIDPersisted = true
+		} else if s.deviceIDStore != nil && accountID > 0 {
+			if canonical, ok := CanonicalClaudeDeviceID(persistedID); ok {
+				if ensured, dbErr := s.deviceIDStore.EnsureClaudeDeviceID(ctx, accountID, canonical); dbErr == nil && ensured != "" {
+					fp.ClientID = ensured
+					fp.DeviceIDPersisted = true
+				} else if dbErr != nil {
+					logger.LegacyPrintf("service.identity", "Warning: failed to backfill legacy device_id on cache miss for account %d: %v", accountID, dbErr)
+				}
+			}
+		}
+	case s.deviceIDStore != nil && accountID > 0:
+		candidate := generateClientID()
+		if ensured, dbErr := s.deviceIDStore.EnsureClaudeDeviceID(ctx, accountID, candidate); dbErr == nil && ensured != "" {
+			fp.ClientID = ensured
+			fp.DeviceIDPersisted = true
+		} else {
+			logger.LegacyPrintf("service.identity", "Warning: failed to persist claude_device_id for account %d: %v (falling back to deterministic device_id)", accountID, dbErr)
+			fp.ClientID = deriveDeterministicClaudeDeviceID(accountID)
+			dbFallbackDegraded = true
+		}
+	default:
+		fp.ClientID = generateClientID()
+	}
 	fp.UpdatedAt = time.Now().Unix()
 
-	// 保存到缓存（7天TTL，每24小时自动续期）
-	if err := s.cache.SetFingerprint(ctx, accountID, fp); err != nil {
-		logger.LegacyPrintf("service.identity", "Warning: failed to cache fingerprint for account %d: %v", accountID, err)
+	// DB 写入失败触发确定性降级时不写入 Redis，避免将未落库降级值固化 7 天；待 DB 恢复后自动落库。
+	if dbFallbackDegraded || s.cache == nil {
+		return fp, nil
+	}
+
+	// 保存到缓存（7天TTL，每24小时自动续期）；优先用 SET NX 防止多实例冷启动互相覆盖。
+	if nxCache, ok := s.cache.(fingerprintNXCache); ok {
+		created, setErr := nxCache.SetFingerprintNX(ctx, accountID, fp)
+		if setErr != nil {
+			logger.LegacyPrintf("service.identity", "Warning: failed to cache fingerprint (SET NX) for account %d: %v", accountID, setErr)
+		} else if !created {
+			if winner, getErr := s.cache.GetFingerprint(ctx, accountID); getErr == nil && winner != nil {
+				if (persistedID != "" || fp.DeviceIDPersisted) && winner.ClientID != fp.ClientID {
+					// DB 持久化的 device_id 为唯一权威，纠正竞态落入 Redis 的非权威值。
+					if err := s.cache.SetFingerprint(ctx, accountID, fp); err != nil {
+						logger.LegacyPrintf("service.identity", "Warning: failed to reconcile fingerprint cache for account %d: %v", accountID, err)
+					}
+				} else {
+					return winner, nil
+				}
+			}
+		}
+	} else {
+		if setErr := s.cache.SetFingerprint(ctx, accountID, fp); setErr != nil {
+			logger.LegacyPrintf("service.identity", "Warning: failed to cache fingerprint for account %d: %v", accountID, setErr)
+		}
 	}
 
 	logger.LegacyPrintf("service.identity", "Created new fingerprint for account %d with client_id: %s", accountID, fp.ClientID)
 	return fp, nil
+}
+
+func (s *IdentityService) finalizeCachedFingerprint(
+	ctx context.Context,
+	accountID int64,
+	cached *Fingerprint,
+	profile claude.VersionProfile,
+	headers http.Header,
+	needWrite bool,
+) *Fingerprint {
+	needWrite = s.applyCachedFingerprintMutations(accountID, cached, profile, headers, needWrite)
+	if !needWrite && time.Since(time.Unix(cached.UpdatedAt, 0)) > 24*time.Hour {
+		// 距上次写入超过24小时，续期TTL
+		needWrite = true
+	}
+	if needWrite && s.cache != nil {
+		cached.UpdatedAt = time.Now().Unix()
+		if err := s.cache.SetFingerprint(ctx, accountID, cached); err != nil {
+			logger.LegacyPrintf("service.identity", "Warning: failed to refresh fingerprint for account %d: %v", accountID, err)
+		}
+	}
+	return cached
+}
+
+func (s *IdentityService) finalizeCachedFingerprintWithoutCacheWrite(
+	accountID int64,
+	cached *Fingerprint,
+	profile claude.VersionProfile,
+	headers http.Header,
+) *Fingerprint {
+	_ = s.applyCachedFingerprintMutations(accountID, cached, profile, headers, false)
+	return cached
+}
+
+func (s *IdentityService) applyCachedFingerprintMutations(
+	accountID int64,
+	cached *Fingerprint,
+	profile claude.VersionProfile,
+	headers http.Header,
+	needWrite bool,
+) bool {
+	clientUA := strings.TrimSpace(headers.Get("User-Agent"))
+	uaAcceptable := isAcceptableFingerprintUserAgent(clientUA)
+
+	// 只在真正阻止了一次写入时记录，便于定位污染源，同时避免被毒化客户端的
+	// 高频重试刷屏（无重置头的 429 会落到 5 秒兜底冷却，重试相当密集）。
+	if !uaAcceptable && clientUA != "" && isNewerVersion(clientUA, cached.UserAgent) {
+		logger.LegacyPrintf("service.identity",
+			"Rejected fingerprint user-agent for account %d: %q (malformed or implausible version)",
+			accountID, clientUA)
+	}
+
+	if !isAcceptableFingerprintUserAgent(cached.UserAgent) {
+		// 自愈：缓存中已是畸形/哨兵 UA（本次加固之前写入的）。指纹在活跃账号上
+		// 懒续期后近乎永不过期，且系统内没有重置入口——不在读取时纠正，存量被
+		// 毒化的账号就只能靠手工删 Redis 键恢复。
+		poisoned := cached.UserAgent
+		if uaAcceptable {
+			mergeHeadersIntoFingerprint(cached, headers)
+		} else {
+			cached.UserAgent = profile.UserAgent()
+		}
+		needWrite = true
+		logger.LegacyPrintf("service.identity",
+			"Replaced malformed cached fingerprint for account %d: %q -> %q",
+			accountID, poisoned, cached.UserAgent)
+	} else if uaAcceptable && isClaudeCLIUserAgent(clientUA) && !isClaudeCLIUserAgent(cached.UserAgent) {
+		// 缓存里的身份不是 claude-cli（首次请求来自 curl / SDK 探针，形态合法所以
+		// 不会被上面的自愈逻辑拦下），而当前客户端是真 CLI：整体换成客户端的。
+		// 否则账号会永久用 curl/x.y 的 UA 和 SDK 默认 stainless 值出站。
+		mergeHeadersIntoFingerprint(cached, headers)
+		needWrite = true
+		logger.LegacyPrintf("service.identity",
+			"Replaced non-CLI cached fingerprint for account %d: %q -> %q", accountID, cached.UserAgent, clientUA)
+	} else {
+		// 客户端送来更新版本时的常规升级：merge 语义 — 仅更新请求中实际携带的字段，
+		// 保留缓存值，避免缺失的头被硬编码默认值覆盖（如新 CLI 版本 + 旧 SDK 默认值的不一致）
+		if uaAcceptable && isNewerVersion(clientUA, cached.UserAgent) {
+			mergeHeadersIntoFingerprint(cached, headers)
+			needWrite = true
+			logger.LegacyPrintf("service.identity", "Updated fingerprint for account %d: %s (merge update)", accountID, clientUA)
+		}
+	}
+
+	// 版本钉住（pin）：heal 与 healthy 两条缓存命中路径共同的后置条件，作用在
+	// 上面的客户端常规升级之后、把结果覆盖掉。账号绑定的版本是唯一事实来源：
+	// UA 版本段、X-Stainless-* 必须与 billing cc_version / beta 集合 / TLS 握手
+	// 同源，否则"UA 说 2.1.311、cc_version 说 2.1.26x"就是拼接痕迹。
+	if pinnedUA, changed := pinUserAgentVersion(cached.UserAgent, profile.Version); changed {
+		logger.LegacyPrintf("service.identity",
+			"Pinned cached fingerprint claude-cli version for account %d: %s -> %s", accountID, cached.UserAgent, pinnedUA)
+		cached.UserAgent = pinnedUA
+		needWrite = true
+		if profile.StainlessPackageVersion != "" && cached.StainlessPackageVersion != profile.StainlessPackageVersion {
+			cached.StainlessPackageVersion = profile.StainlessPackageVersion
+		}
+		if profile.StainlessRuntimeVersion != "" && cached.StainlessRuntimeVersion != profile.StainlessRuntimeVersion {
+			cached.StainlessRuntimeVersion = profile.StainlessRuntimeVersion
+		}
+	}
+
+	return needWrite
 }
 
 // isClaudeCLIUserAgent 判断 UA 是否来自 Claude Code CLI 本体。
@@ -438,15 +744,17 @@ func (s *IdentityService) ApplyFingerprint(req *http.Request, fp *Fingerprint) {
 }
 
 // RewriteUserID 重写body中的metadata.user_id
-// 支持旧拼接格式和新 JSON 格式的 user_id 解析，
-// 根据 fingerprintUA 版本选择输出格式。
+// 支持旧拼接格式和新 JSON 格式的 user_id 解析，也支持对非标准 metadata.user_id（如 "user-123"）
+// 做强制归一化，不再原样透传给 OAuth 上游。
+// 当 accountUUID 为空时，输出中的 account_uuid 写 ""，不跳过 device_id 统一与 session_id 重写。
 //
-// 重要：此函数使用 json.RawMessage 保留其他字段的原始字节，
+// 重要：此函数使用 sjson.SetBytes 保留其他字段的原始字节，
 // 避免重新序列化导致 thinking 块等内容被修改。
 func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
-	if len(body) == 0 || accountUUID == "" || cachedClientID == "" {
+	if len(body) == 0 || cachedClientID == "" {
 		return body, nil
 	}
+	accountUUID = strings.TrimSpace(accountUUID)
 
 	metadata := gjson.GetBytes(body, "metadata")
 	if !metadata.Exists() || metadata.Type == gjson.Null {
@@ -457,30 +765,41 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
 	}
 
 	userIDResult := metadata.Get("user_id")
-	if !userIDResult.Exists() || userIDResult.Type != gjson.String {
+	if !userIDResult.Exists() || userIDResult.Type == gjson.Null {
 		return body, nil
 	}
-	userID := userIDResult.String()
-	if userID == "" {
-		return body, nil
+	var (
+		rawUserID string
+		parsed    *ParsedUserID
+	)
+	if userIDResult.Type == gjson.String {
+		rawUserID = userIDResult.String()
+		if strings.TrimSpace(rawUserID) == "" {
+			return body, nil
+		}
+		parsed = ParseMetadataUserID(rawUserID)
+	} else {
+		rawUserID = strings.TrimSpace(userIDResult.Raw)
+		if rawUserID == "" {
+			return body, nil
+		}
 	}
 
-	// 解析 user_id（兼容旧拼接格式和新 JSON 格式）
-	parsed := ParseMetadataUserID(userID)
-	if parsed == nil {
-		return body, nil
+	// 生成新的session hash:
+	// - 标准格式：SHA256(accountID::sessionTail) -> UUID格式
+	// - 非标准格式（如 "user-123"）：SHA256(accountID::raw::<rawUserID>) -> UUID格式，强制归一化
+	var seed string
+	if parsed != nil {
+		seed = fmt.Sprintf("%d::%s", accountID, parsed.SessionID)
+	} else {
+		seed = fmt.Sprintf("%d::raw::%s", accountID, rawUserID)
 	}
-
-	sessionTail := parsed.SessionID // 原始session UUID
-
-	// 生成新的session hash: SHA256(accountID::sessionTail) -> UUID格式
-	seed := fmt.Sprintf("%d::%s", accountID, sessionTail)
 	newSessionHash := generateUUIDFromSeed(seed)
 
 	// 根据客户端版本选择输出格式
 	version := ExtractCLIVersion(fingerprintUA)
 	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, newSessionHash, version)
-	if newUserID == userID {
+	if userIDResult.Type == gjson.String && newUserID == rawUserID {
 		return body, nil
 	}
 
@@ -495,9 +814,14 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
 // 如果账号启用了会话ID伪装（session_id_masking_enabled），
 // 则在完成常规重写后，将 session 部分替换为固定的伪装ID（15分钟内保持不变）
 //
-// 重要：此函数使用 json.RawMessage 保留其他字段的原始字节，
+// 重要：此函数使用 sjson.SetBytes 保留其他字段的原始字节，
 // 避免重新序列化导致 thinking 块等内容被修改。
 func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []byte, account *Account, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
+	if account == nil {
+		return body, nil
+	}
+	accountUUID = strings.TrimSpace(accountUUID)
+
 	// 先执行常规的 RewriteUserID 逻辑
 	newBody, err := s.RewriteUserID(body, account.ID, accountUUID, cachedClientID, fingerprintUA)
 	if err != nil {
@@ -505,7 +829,7 @@ func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []b
 	}
 
 	// 检查是否启用会话ID伪装
-	if !account.IsSessionIDMaskingEnabled() {
+	if !account.IsSessionIDMaskingEnabled() || s.cache == nil {
 		return newBody, nil
 	}
 
@@ -550,9 +874,9 @@ func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []b
 		logger.LegacyPrintf("service.identity", "Warning: failed to set masked session ID for account %d: %v", account.ID, err)
 	}
 
-	// 用 FormatMetadataUserID 重建（保持与 RewriteUserID 相同的格式）
+	// 用 FormatMetadataUserID 重建（保持与 RewriteUserID 相同的格式与权威 device_id / account_uuid）
 	version := ExtractCLIVersion(fingerprintUA)
-	newUserID := FormatMetadataUserID(uidParsed.DeviceID, uidParsed.AccountUUID, maskedSessionID, version)
+	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, maskedSessionID, version)
 
 	slog.Debug("session_id_masking_applied",
 		"account_id", account.ID,

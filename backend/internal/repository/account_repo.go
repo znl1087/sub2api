@@ -71,12 +71,16 @@ var schedulerNeutralExtraKeys = map[string]struct{}{
 	"codex_referral_snapshot":    {},
 	"grok_billing_snapshot":      {},
 	"session_window_utilization": {},
+	service.ClaudeDeviceIDExtraKey: {},
 }
 
 const postgresParameterBatchSize = 50000
 
 const codexFingerprintSeedCanonicalPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 const codexFingerprintNilSeed = "00000000-0000-0000-0000-000000000000"
+const claudeDeviceIDCanonicalPattern = "^[0-9a-f]{64}$"
+
+var _ service.ClaudeDeviceIDStore = (*accountRepository)(nil)
 
 func codexFingerprintSeedValidSQL(extraExpr string) string {
 	value := "(" + extraExpr + " ->> 'codex_fingerprint_seed')"
@@ -95,12 +99,14 @@ func stripCodexFingerprintSeedFromExtraUpdate(extra map[string]any) map[string]a
 	if extra == nil {
 		return nil
 	}
-	if _, exists := extra["codex_fingerprint_seed"]; !exists {
+	_, hasCodexSeed := extra["codex_fingerprint_seed"]
+	_, hasClaudeDeviceID := extra[service.ClaudeDeviceIDExtraKey]
+	if !hasCodexSeed && !hasClaudeDeviceID {
 		return extra
 	}
-	stripped := make(map[string]any, len(extra)-1)
+	stripped := make(map[string]any, len(extra))
 	for key, value := range extra {
-		if key == "codex_fingerprint_seed" {
+		if key == "codex_fingerprint_seed" || key == service.ClaudeDeviceIDExtraKey {
 			continue
 		}
 		stripped[key] = value
@@ -680,7 +686,8 @@ func lockAndMergeAccountProbeExtra(
 			extra -> 'opencode_go_usage_snapshot',
 			extra -> 'grok_observed_models',
 			extra -> 'upstream_model_metadata',
-			extra -> 'upstream_billing_group_sync_enabled'
+			extra -> 'upstream_billing_group_sync_enabled',
+			extra -> 'claude_device_id'
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
@@ -712,6 +719,7 @@ func lockAndMergeAccountProbeExtra(
 		currentOpenCodeSnapshot        []byte
 		currentGrokObservedModels      []byte
 		currentUpstreamModelMetadata   []byte
+		currentClaudeDeviceID          []byte
 	)
 	if err := rows.Scan(
 		&identityUnchanged,
@@ -729,6 +737,7 @@ func lockAndMergeAccountProbeExtra(
 		&currentGrokObservedModels,
 		&currentUpstreamModelMetadata,
 		&currentGroupSyncEnabled,
+		&currentClaudeDeviceID,
 	); err != nil {
 		return nil, err
 	}
@@ -848,6 +857,27 @@ func lockAndMergeAccountProbeExtra(
 		}
 		if ok {
 			extra[key] = value
+		}
+	}
+	// claude_device_id 是系统托管身份字段：行锁内若 DB 已有合法 64 位小写 hex 则无条件保留，
+	// 避免常规编辑/并发回填互相覆盖；DB 尚无值时只接受合法 64 位 hex，非法值剔除。
+	if rawVal, ok, err := decodeAccountExtraJSON(currentClaudeDeviceID); err != nil {
+		return nil, err
+	} else if ok {
+		if strVal, isStr := rawVal.(string); isStr {
+			if canonical, valid := service.CanonicalClaudeDeviceID(strVal); valid {
+				extra[service.ClaudeDeviceIDExtraKey] = canonical
+			}
+		}
+	} else if incoming, exists := extra[service.ClaudeDeviceIDExtraKey]; exists {
+		if strVal, isStr := incoming.(string); isStr {
+			if canonical, valid := service.CanonicalClaudeDeviceID(strVal); valid {
+				extra[service.ClaudeDeviceIDExtraKey] = canonical
+			} else {
+				delete(extra, service.ClaudeDeviceIDExtraKey)
+			}
+		} else {
+			delete(extra, service.ClaudeDeviceIDExtraKey)
 		}
 	}
 	return extra, nil
@@ -3005,6 +3035,115 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 		}
 	}
 	return nil
+}
+
+func (r *accountRepository) claudeDeviceIDExecutor(ctx context.Context) sqlExecutor {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		return tx.Client()
+	}
+	if r.sql != nil {
+		return r.sql
+	}
+	return r.client
+}
+
+// GetClaudeDeviceID reads the persisted canonical 64-char lowercase hex device_id
+// for an account without modifying the row.
+func (r *accountRepository) GetClaudeDeviceID(ctx context.Context, accountID int64) (string, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.GetClaudeDeviceID(ctx, accountID)
+	}
+	if accountID <= 0 {
+		return "", nil
+	}
+	exec := r.claudeDeviceIDExecutor(ctx)
+	if exec == nil {
+		return "", errors.New("account repository sql executor is nil")
+	}
+	rows, err := exec.QueryContext(
+		ctx,
+		`SELECT COALESCE(extra ->> 'claude_device_id', '') FROM accounts WHERE id = $1 AND deleted_at IS NULL`,
+		accountID,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return "", err
+		}
+		return "", service.ErrAccountNotFound
+	}
+	var raw string
+	if err := rows.Scan(&raw); err != nil {
+		return "", err
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if canonical, ok := service.CanonicalClaudeDeviceID(raw); ok {
+		return canonical, nil
+	}
+	return "", nil
+}
+
+// EnsureClaudeDeviceID atomically persists candidate into accounts.extra['claude_device_id']
+// only if no valid 64-char lowercase hex value is already stored, and returns the winning value.
+func (r *accountRepository) EnsureClaudeDeviceID(ctx context.Context, accountID int64, candidate string) (string, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.EnsureClaudeDeviceID(ctx, accountID, candidate)
+	}
+	if accountID <= 0 {
+		return "", service.ErrAccountNotFound
+	}
+	canonicalCandidate, ok := service.CanonicalClaudeDeviceID(candidate)
+	if !ok {
+		return "", errors.New("invalid claude device id")
+	}
+	exec := r.claudeDeviceIDExecutor(ctx)
+	if exec == nil {
+		return "", errors.New("account repository sql executor is nil")
+	}
+	rows, err := exec.QueryContext(
+		ctx,
+		`UPDATE accounts
+		SET extra = CASE
+				WHEN COALESCE(extra ->> 'claude_device_id', '') ~ '`+claudeDeviceIDCanonicalPattern+`' THEN extra
+				ELSE jsonb_set(COALESCE(extra, '{}'::jsonb), '{claude_device_id}', to_jsonb($1::text), true)
+			END,
+			updated_at = CASE
+				WHEN COALESCE(extra ->> 'claude_device_id', '') ~ '`+claudeDeviceIDCanonicalPattern+`' THEN updated_at
+				ELSE NOW()
+			END
+		WHERE id = $2 AND deleted_at IS NULL
+		RETURNING COALESCE(extra ->> 'claude_device_id', '')`,
+		canonicalCandidate, accountID,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return "", err
+		}
+		return "", service.ErrAccountNotFound
+	}
+	var persisted string
+	if err := rows.Scan(&persisted); err != nil {
+		return "", err
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if dbent.TxFromContext(ctx) == nil && r.client != nil && r.schedulerCache != nil {
+		r.syncSchedulerAccountSnapshot(ctx, accountID)
+	}
+	if canonical, ok := service.CanonicalClaudeDeviceID(persisted); ok {
+		return canonical, nil
+	}
+	return persisted, nil
 }
 
 // UpdateUpstreamBillingProbeSnapshot stores a probe result only while the

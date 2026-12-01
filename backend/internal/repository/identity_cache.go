@@ -57,6 +57,15 @@ func (c *identityCache) SetFingerprint(ctx context.Context, accountID int64, fp 
 	return c.rdb.Set(ctx, key, val, fingerprintTTL).Err()
 }
 
+func (c *identityCache) SetFingerprintNX(ctx context.Context, accountID int64, fp *service.Fingerprint) (bool, error) {
+	key := fingerprintKey(accountID)
+	val, err := json.Marshal(fp)
+	if err != nil {
+		return false, err
+	}
+	return c.rdb.SetNX(ctx, key, val, fingerprintTTL).Result()
+}
+
 func (c *identityCache) GetMaskedSessionID(ctx context.Context, accountID int64) (string, error) {
 	key := maskedSessionKey(accountID)
 	val, err := c.rdb.Get(ctx, key).Result()
