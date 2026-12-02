@@ -105,6 +105,45 @@ func TestGrokAttributableInvalidEncryptedContentDigests(t *testing.T) {
 	mixed := []byte(`{"input":[{"type":"reasoning","encrypted_content":"a"},{"type":"compaction","encrypted_content":"b"}]}`)
 	require.Nil(t, grokAttributableInvalidEncryptedContentDigests(mixed))
 	require.Nil(t, grokAttributableInvalidEncryptedContentDigests([]byte(`{"input":"hi"}`)))
+
+	// 重试会删除每一个存在的 encrypted_content：空串、空白串、null、非字符串值
+	// 与一个非空密文并存时，同样无法唯一归因。
+	for _, other := range []string{`""`, `"   "`, `null`, `42`, `{"blob":"x"}`, `["a"]`} {
+		for _, itemType := range []string{"reasoning", "compaction", "compaction_summary"} {
+			body := []byte(`{"input":[{"type":"` + itemType + `","encrypted_content":` + other + `},{"type":"reasoning","encrypted_content":"a"}]}`)
+			require.Nil(t, grokAttributableInvalidEncryptedContentDigests(body), "%s encrypted_content=%s", itemType, other)
+		}
+	}
+	require.Nil(t, grokAttributableInvalidEncryptedContentDigests([]byte(`{"input":{"type":"reasoning","encrypted_content":""}}`)))
+	require.Equal(t, []string{openAIEncryptedContentDigest("a")},
+		grokAttributableInvalidEncryptedContentDigests([]byte(`{"input":{"type":"reasoning","encrypted_content":"a"}}`)), "单对象 input")
+	// 重试不会动的项类型不参与归因。
+	require.Equal(t, []string{openAIEncryptedContentDigest("a")},
+		grokAttributableInvalidEncryptedContentDigests([]byte(`{"input":[{"type":"agent_message","encrypted_content":""},{"type":"reasoning","encrypted_content":"a"}]}`)))
+}
+
+// 同一请求里一个空的 encrypted_content 与一个非空密文并存：明确解密拒绝后剥离
+// 重试成功，但上游拒绝的可能是那个空值，不能把非空密文写入 lineage。
+func TestForwardGrokResponses_EmptyEncryptedContentAlongsideCipherIsNotRecorded(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		grokLineageJSONResponse(http.StatusBadRequest, grokLineageDecryptErrorBody),
+		grokLineageOKResponse("resp_1"),
+		grokLineageOKResponse("resp_2"),
+	}}
+	svc := grokLineageTestService(upstream)
+	account := grokLineageTestAccount(47)
+	first := `{"model":"grok-4.5","stream":false,"prompt_cache_key":"sess-empty-cipher","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"a"}],"encrypted_content":""},{"type":"reasoning","summary":[{"type":"summary_text","text":"b"}],"encrypted_content":"valid-cipher"},{"type":"message","role":"user","content":"hi"}]}`
+
+	require.NoError(t, grokLineageResponsesTurn(t, svc, account, "/v1/responses", 88, first, false))
+	require.Len(t, upstream.bodies, 2, "本轮仍应剥离后重试一次")
+	require.NotContains(t, string(upstream.bodies[1]), "encrypted_content")
+	require.False(t, grokLineageHasRecords(svc), "存在空 encrypted_content 时归因不唯一，不得写入 lineage")
+
+	next := `{"model":"grok-4.5","stream":false,"prompt_cache_key":"sess-empty-cipher","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"b"}],"encrypted_content":"valid-cipher"},{"type":"message","role":"user","content":"hi again"}]}`
+	require.NoError(t, grokLineageResponsesTurn(t, svc, account, "/v1/responses", 88, next, false))
+	require.Len(t, upstream.bodies, 3, "下一轮不得再有主动剥离或重试")
+	require.Contains(t, string(upstream.bodies[2]), "valid-cipher", "下一轮只带该密文时必须原样发出")
 }
 
 // HTTP 200 只是状态码：流内 response.failed 说明重试并没有成功，不能留下毒化记录。

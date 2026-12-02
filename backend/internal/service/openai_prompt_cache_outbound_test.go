@@ -358,6 +358,76 @@ func TestForwardResponsesViaRawChatCompletions_ExplicitCacheMode(t *testing.T) {
 	})
 }
 
+// 官方 gpt-5.6 Responses→Chat 回退：三类在 Chat 侧可表达的断点形态都必须保留
+// 原断点，并因此保留 prompt_cache_options.mode = "explicit"。
+func TestForwardResponsesViaRawChatCompletions_ExplicitCacheModeKeepsExpressibleBreakpoints(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	request := func(input string) string {
+		return `{"model":"gpt-5.6","stream":false,"prompt_cache_options":{"mode":"explicit","ttl":"30m"},"input":` + input + `}`
+	}
+	requireExplicitKept := func(t *testing.T, out []byte) {
+		t.Helper()
+		require.Equal(t, "explicit", gjson.GetBytes(out, "prompt_cache_options.mode").String(), "断点保留时不得去掉显式模式: %s", out)
+		require.Equal(t, "30m", gjson.GetBytes(out, "prompt_cache_options.ttl").String())
+	}
+
+	t.Run("adjacent assistant messages", func(t *testing.T) {
+		out := promptCacheTestResponsesToChatFallback(t, promptCacheTestOpenAIAPIKeyAccount(91, ""), request(`[
+			{"type":"message","role":"user","content":"question"},
+			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"part one","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"part two"}]},
+			{"type":"message","role":"user","content":"follow up"}
+		]`))
+		requireExplicitKept(t, out)
+		messages := gjson.GetBytes(out, "messages").Array()
+		require.Len(t, messages, 3, "相邻助手消息仍合并为一条")
+		require.Equal(t, "assistant", messages[1].Get("role").String())
+		require.JSONEq(t, `[{"type":"text","text":"part one","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"part two"}]`,
+			messages[1].Get("content").Raw)
+	})
+
+	t.Run("function tool text output array", func(t *testing.T) {
+		out := promptCacheTestResponsesToChatFallback(t, promptCacheTestOpenAIAPIKeyAccount(92, ""), request(`[
+			{"type":"message","role":"user","content":"question"},
+			{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"tool result","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+			{"type":"message","role":"user","content":"follow up"}
+		]`))
+		requireExplicitKept(t, out)
+		messages := gjson.GetBytes(out, "messages").Array()
+		require.Len(t, messages, 4)
+		require.Equal(t, "tool", messages[2].Get("role").String())
+		require.Equal(t, "call_1", messages[2].Get("tool_call_id").String())
+		require.JSONEq(t, `[{"type":"text","text":"tool result","prompt_cache_breakpoint":{"mode":"explicit"}}]`, messages[2].Get("content").Raw)
+	})
+
+	t.Run("user input_file by file_id", func(t *testing.T) {
+		out := promptCacheTestResponsesToChatFallback(t, promptCacheTestOpenAIAPIKeyAccount(93, ""), request(`[
+			{"type":"message","role":"user","content":[
+				{"type":"input_file","file_id":"file_abc","prompt_cache_breakpoint":{"mode":"explicit"}},
+				{"type":"input_text","text":"summarize"}
+			]}
+		]`))
+		requireExplicitKept(t, out)
+		require.JSONEq(t, `[{"type":"file","file":{"file_id":"file_abc"},"prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"summarize"}]`,
+			gjson.GetBytes(out, "messages.0.content").Raw)
+	})
+
+	t.Run("custom relay still carries none of them", func(t *testing.T) {
+		out := promptCacheTestResponsesToChatFallback(t, promptCacheTestOpenAIAPIKeyAccount(94, "http://upstream.example"), request(`[
+			{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file_abc","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"summarize"}]},
+			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"part one","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+			{"type":"message","role":"assistant","content":"part two"},
+			{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_1","output":"tool result"}
+		]`))
+		requirePromptCacheFieldsStripped(t, out)
+		require.Equal(t, "summarize", gjson.GetBytes(out, "messages.0.content").String(), "非官方上游不带 file 内容块")
+		require.Equal(t, "part one\n\npart two", gjson.GetBytes(out, "messages.1.content").String())
+		require.NotContains(t, gjson.GetBytes(out, "messages.0").Raw+gjson.GetBytes(out, "messages.1").Raw, "prompt_cache_breakpoint")
+	})
+}
+
 func TestDropOrphanOpenAIChatExplicitCacheMode(t *testing.T) {
 	withBreakpoint := []byte(`{"prompt_cache_options":{"mode":"explicit"},"messages":[{"role":"user","content":[{"type":"text","text":"a","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}`)
 	out, err := dropOrphanOpenAIChatExplicitCacheMode(withBreakpoint)

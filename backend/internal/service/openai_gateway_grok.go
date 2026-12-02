@@ -561,21 +561,42 @@ func (s *OpenAIGatewayService) grokInvalidEncryptedContentLineageKey(
 }
 
 // grokAttributableInvalidEncryptedContentDigests 返回可被明确归因为失效的密文
-// 摘要：仅当请求只携带一个不同的 encrypted_content 时成立。混合历史（多个不同
-// 密文）里无法判断上游拒绝的是哪一个，全部标记会在下一轮误删合法密文并破坏
-// 前缀缓存，此时返回 nil（本轮仍剥离重试，但不落 lineage）。
+// 摘要：仅当重试会删除的每一个 encrypted_content 都是同一个非空字符串时成立。
+// 混合历史（多个不同密文）里无法判断上游拒绝的是哪一个，全部标记会在下一轮
+// 误删合法密文并破坏前缀缓存。空串、空白串、null 与非字符串值同样会被重试一并
+// 删除，而上游拒绝的可能正是它们，所以只要出现也算归因不唯一。此时返回 nil
+// （本轮仍剥离重试，但不落 lineage）。
 func grokAttributableInvalidEncryptedContentDigests(body []byte) []string {
 	only := ""
-	for _, digest := range collectOpenAIEncryptedContentDigestsRaw(body) {
-		if only == "" {
-			only = digest
-			continue
+	attributable := true
+	inspect := func(item gjson.Result) bool {
+		if !openAIEncryptedLineageItemType(item.Get("type").String()) {
+			return true
 		}
-		if digest != only {
-			return nil
+		encrypted := item.Get("encrypted_content")
+		if !encrypted.Exists() {
+			return true
 		}
+		if encrypted.Type != gjson.String || strings.TrimSpace(encrypted.String()) == "" {
+			attributable = false
+			return false
+		}
+		digest := openAIEncryptedContentDigest(encrypted.String())
+		if only != "" && digest != only {
+			attributable = false
+			return false
+		}
+		only = digest
+		return true
 	}
-	if only == "" {
+	input := gjson.GetBytes(body, "input")
+	switch {
+	case input.IsArray():
+		input.ForEach(func(_, item gjson.Result) bool { return inspect(item) })
+	case input.IsObject():
+		inspect(input)
+	}
+	if !attributable || only == "" {
 		return nil
 	}
 	return []string{only}

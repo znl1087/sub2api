@@ -567,6 +567,18 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			}
 			delete(mediaByCallID, callID)
 
+			if opts != nil && opts.PreservePromptCacheBreakpoints {
+				if content, ok := toolOutputTextPartsWithBreakpoints(outputRaw); ok {
+					messages = append(messages, ChatMessage{
+						Role:       "tool",
+						ToolCallID: callID,
+						Content:    content,
+					})
+					pendingReasoning = ""
+					continue
+				}
+			}
+
 			outputText, media, rewritten := extractToolOutputMedia(outputRaw)
 			if rewritten {
 				if callID != "" {
@@ -678,9 +690,15 @@ func appendAssistantMessage(messages []ChatMessage, msg ChatMessage) []ChatMessa
 
 	prev := &messages[len(messages)-1]
 	if !isBlankChatContent(msg.Content) {
-		if isBlankChatContent(prev.Content) {
+		switch {
+		case isBlankChatContent(prev.Content):
 			prev.Content = msg.Content
-		} else {
+		case chatContentHasPromptCacheBreakpoint(prev.Content) || chatContentHasPromptCacheBreakpoint(msg.Content):
+			// A marker lives on a content part: joining both sides into one
+			// string would drop it, so keep the parts in their original order.
+			merged, _ := json.Marshal(append(chatContentTextParts(prev.Content), chatContentTextParts(msg.Content)...))
+			prev.Content = merged
+		default:
 			joined, _ := json.Marshal(chatMessageContentText(prev.Content) + "\n\n" + chatMessageContentText(msg.Content))
 			prev.Content = joined
 		}
@@ -696,6 +714,82 @@ func appendAssistantMessage(messages []ChatMessage, msg ChatMessage) []ChatMessa
 		}
 	}
 	return messages
+}
+
+// chatContentHasPromptCacheBreakpoint reports whether Chat message content is a
+// part array carrying at least one prompt_cache_breakpoint marker.
+func chatContentHasPromptCacheBreakpoint(raw json.RawMessage) bool {
+	var parts []ChatContentPart
+	if err := json.Unmarshal(bytesTrimSpace(raw), &parts); err != nil {
+		return false
+	}
+	for _, part := range parts {
+		if marker := bytesTrimSpace(part.PromptCacheBreakpoint); len(marker) > 0 && string(marker) != "null" {
+			return true
+		}
+	}
+	return false
+}
+
+// chatContentTextParts lifts Chat message content into text parts: a part array
+// keeps its text parts and their markers, a plain string becomes one text part
+// without a marker.
+func chatContentTextParts(raw json.RawMessage) []ChatContentPart {
+	raw = bytesTrimSpace(raw)
+	var parts []ChatContentPart
+	if err := json.Unmarshal(raw, &parts); err == nil {
+		textParts := make([]ChatContentPart, 0, len(parts))
+		for _, part := range parts {
+			if part.Type == "text" && part.Text != "" {
+				textParts = append(textParts, part)
+			}
+		}
+		return textParts
+	}
+	if text := chatMessageContentText(raw); text != "" {
+		return []ChatContentPart{{Type: "text", Text: text}}
+	}
+	return nil
+}
+
+// toolOutputTextPartsWithBreakpoints turns a tool output that is an array of
+// text content parts carrying at least one prompt_cache_breakpoint into Chat
+// text parts, so the markers survive instead of being stringified with the
+// rest of the output. Any other output shape (plain string, object, an array
+// with media or other part types, no marker) reports ok=false and keeps the
+// existing byte-preserving path.
+func toolOutputTextPartsWithBreakpoints(outputRaw json.RawMessage) (json.RawMessage, bool) {
+	var rawParts []map[string]json.RawMessage
+	if err := json.Unmarshal(bytesTrimSpace(outputRaw), &rawParts); err != nil || len(rawParts) == 0 {
+		return nil, false
+	}
+	parts := make([]ChatContentPart, 0, len(rawParts))
+	hasBreakpoint := false
+	for _, part := range rawParts {
+		switch rawString(part["type"]) {
+		case "input_text", "output_text", "text":
+		default:
+			return nil, false
+		}
+		text := rawString(part["text"])
+		if text == "" {
+			continue
+		}
+		chatPart := ChatContentPart{Type: "text", Text: text}
+		if hasPromptCacheBreakpoint(part) {
+			chatPart.PromptCacheBreakpoint = part["prompt_cache_breakpoint"]
+			hasBreakpoint = true
+		}
+		parts = append(parts, chatPart)
+	}
+	if !hasBreakpoint {
+		return nil, false
+	}
+	content, err := json.Marshal(parts)
+	if err != nil {
+		return nil, false
+	}
+	return content, true
 }
 
 // AgentMessageText concatenates agent_message text and plaintext encrypted_content
@@ -1061,7 +1155,7 @@ func responsesContentToChatContent(raw json.RawMessage, role string, preserveBre
 
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err == nil {
-		if preserveBreakpoints && hasPromptCacheBreakpoint(obj) {
+		if preserveBreakpoints && (hasPromptCacheBreakpoint(obj) || rawString(obj["type"]) == "input_file") {
 			return responsesContentPartsToChatContent([]json.RawMessage{raw}, role, true)
 		}
 		return chatContentFromSingleResponsesPart(rawString(obj["type"]), obj)
@@ -1116,6 +1210,27 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string,
 				ImageURL: &ChatImageURL{URL: imageURL},
 			}
 			if preserveBreakpoints && role == "user" && hasPromptCacheBreakpoint(part) {
+				chatPart.PromptCacheBreakpoint = part["prompt_cache_breakpoint"]
+				hasBreakpoint = true
+			}
+			chatParts = append(chatParts, chatPart)
+		case "input_file":
+			// Only the official Chat Completions API takes "file" parts, and
+			// only on user messages; file_url has no Chat equivalent.
+			if !preserveBreakpoints || role != "user" {
+				continue
+			}
+			file := &ChatFile{
+				Filename: rawString(part["filename"]),
+				FileData: rawString(part["file_data"]),
+				FileID:   rawString(part["file_id"]),
+			}
+			if file.FileData == "" && file.FileID == "" {
+				continue
+			}
+			hasNonText = true
+			chatPart := ChatContentPart{Type: "file", File: file}
+			if hasPromptCacheBreakpoint(part) {
 				chatPart.PromptCacheBreakpoint = part["prompt_cache_breakpoint"]
 				hasBreakpoint = true
 			}
