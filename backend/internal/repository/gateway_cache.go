@@ -48,14 +48,50 @@ func (c *gatewayCache) GetSessionAccountID(ctx context.Context, groupID int64, s
 	return accountID, nil
 }
 
+// 粘性绑定的 TTL 只延长不缩短：带长 prompt cache retention 的会话（如 24h）在
+// 后续未显式传 retention 的轮次里会以默认 TTL 重绑/刷新同一账号，直接覆盖会
+// 把剩余的长 TTL 缩回默认值，上游缓存还热着就换号。键没有过期时间时 PTTL 为
+// -1，照常补上 TTL；换绑到其他账号则按新 TTL 重写。
+
+// setStickySessionScript binds the session to ARGV[1] with a TTL of ARGV[2]
+// milliseconds. Rebinding the account the key already holds only extends the
+// remaining TTL.
+var setStickySessionScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[2]) then
+    redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  end
+  return 1
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1
+`)
+
+// refreshStickySessionTTLScript renews the TTL to ARGV[1] milliseconds unless
+// the key already has more time left.
+var refreshStickySessionTTLScript = redis.NewScript(`
+if redis.call('PTTL', KEYS[1]) >= tonumber(ARGV[1]) then
+  return 0
+end
+return redis.call('PEXPIRE', KEYS[1], ARGV[1])
+`)
+
 func (c *gatewayCache) SetSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, ttl time.Duration) error {
 	key := buildSessionKey(groupID, sessionHash)
-	return c.rdb.Set(ctx, key, accountID, ttl).Err()
+	if ttl < time.Millisecond {
+		// 无过期时间的写入没有 TTL 可保，保持原有 SET 语义。
+		return c.rdb.Set(ctx, key, accountID, ttl).Err()
+	}
+	// The bound values are stored as decimal strings so the script can compare them.
+	return setStickySessionScript.Run(ctx, c.rdb, []string{key}, strconv.FormatInt(accountID, 10), ttl.Milliseconds()).Err()
 }
 
 func (c *gatewayCache) RefreshSessionTTL(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) error {
 	key := buildSessionKey(groupID, sessionHash)
-	return c.rdb.Expire(ctx, key, ttl).Err()
+	if ttl < time.Millisecond {
+		return c.rdb.Expire(ctx, key, ttl).Err()
+	}
+	return refreshStickySessionTTLScript.Run(ctx, c.rdb, []string{key}, ttl.Milliseconds()).Err()
 }
 
 // DeleteSessionAccountID 删除粘性会话与账号的绑定关系。
@@ -74,12 +110,14 @@ func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64
 // request rebound the key during the forward. ARGV[1] is the account, ARGV[2]
 // the TTL in milliseconds and ARGV[3..] the accounts this request failed over
 // from, which it may have written itself. A key already holding the account only
-// gets its TTL refreshed; a missing key and one holding a replaceable account
-// are written; any other value is left alone and 0 is returned.
+// gets its TTL extended (never shortened); a missing key and one holding a
+// replaceable account are written; any other value is left alone and 0 is returned.
 var compareAndBindStickySessionScript = redis.NewScript(`
 local current = redis.call('GET', KEYS[1])
 if current == ARGV[1] then
-  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[2]) then
+    redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  end
   return 1
 end
 if current == false then

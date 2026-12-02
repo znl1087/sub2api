@@ -227,14 +227,16 @@ func firstHeaderValue(h map[string][]string, name string) string {
 
 // shapeFirstPartyBetas 按凭据与请求特征整形 beta 列表。
 //
-// 只在第一方姿态生效；`oneHour` 取最终出站字节里是否真有 1h 断点。
-func shapeFirstPartyBetas(header string, state *firstPartyState, flavor firstparty.Flavor, body []byte) string {
+// 只在第一方姿态生效；`oneHour` 由调用方按最终出站字节判定（见
+// extendedCacheTTLBetaWanted）。不读 state.OneHour：信封之后 compaction 还会把
+// 1h 断点降回 5m，那份值到这里可能已经过时。
+func shapeFirstPartyBetas(header string, state *firstPartyState, flavor firstparty.Flavor, oneHour bool) string {
 	if state == nil {
 		return header
 	}
 	betas := splitBetaList(header)
 	betas = firstparty.ShapeBetas(firstparty.EnvelopeFirstParty, flavor, betas,
-		state.Thinking, state.OneHour || firstparty.HasLongTTL(body), state.PermissionAuto, state.DefaultTools)
+		state.Thinking, oneHour, state.PermissionAuto, state.DefaultTools)
 	return strings.Join(betas, ",")
 }
 

@@ -108,9 +108,18 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
 	}
 
+	// 转换器不搬运 prompt cache 字段；这里显式带上，再由共用出站规则按账号与
+	// Chat 端点收敛（非官方上游整体剥离，官方上游去掉 Chat 不认的 TTL）。
+	chatReq.PromptCacheRetention = responsesReq.PromptCacheRetention
+	chatReq.PromptCacheOptions = responsesReq.PromptCacheOptions
+
 	chatBody, err := json.Marshal(chatReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal chat completions fallback request: %w", err)
+	}
+	chatBody, err = filterOpenAIPromptCacheFieldsForUpstream(chatBody, account, openAIPromptCacheOutboundChatCompletions)
+	if err != nil {
+		return nil, fmt.Errorf("filter prompt cache fields: %w", err)
 	}
 	chatBody, err = s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, chatBody)
 	if err != nil {

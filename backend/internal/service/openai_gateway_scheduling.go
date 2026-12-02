@@ -305,10 +305,12 @@ func resolveOpenAIStickyRetentionTTLFromBody(body []byte) time.Duration {
 			best = d
 		}
 	}
-	if v := gjson.GetBytes(body, "prompt_cache_retention"); v.Type == gjson.String {
+	// WS 首帧把请求包在 response.create 的 response 里，统一走 payload 视图。
+	payload := openAIRequestPayloadView(body)
+	if v := payload.Get("prompt_cache_retention"); v.Type == gjson.String {
 		consider(v.String())
 	}
-	if opts := gjson.GetBytes(body, "prompt_cache_options"); opts.IsObject() {
+	if opts := payload.Get("prompt_cache_options"); opts.IsObject() {
 		if v := opts.Get("ttl"); v.Type == gjson.String {
 			consider(v.String())
 		}
@@ -320,6 +322,13 @@ func resolveOpenAIStickyRetentionTTLFromBody(body []byte) time.Duration {
 		return openaiStickySessionMaxRetentionTTL
 	}
 	return best
+}
+
+// WithOpenAIStickyRetentionTTLFromBody 把请求体声明的长 prompt cache retention 附到
+// ctx。WS 入口用于调度与绑定的 ctx 不是 c.Request.Context()，GenerateSessionHash
+// 附在 gin 请求上的值传不过去，需要显式附加。
+func WithOpenAIStickyRetentionTTLFromBody(ctx context.Context, body []byte) context.Context {
+	return withOpenAIStickyRetentionTTL(ctx, resolveOpenAIStickyRetentionTTLFromBody(body))
 }
 
 func (s *OpenAIGatewayService) openAIStickySessionTTLForContext(ctx context.Context) time.Duration {

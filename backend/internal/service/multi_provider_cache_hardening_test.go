@@ -222,10 +222,10 @@ func TestOpenAIGatewayService_PromptCacheRetentionAndOptionsPreservation(t *test
 
 	runResponsesForward := func(t *testing.T, account *Account, body []byte) []byte {
 		t.Helper()
-		respBody := `{"id":"resp_1","model":"gpt-5.4","status":"completed","usage":{"input_tokens":10,"output_tokens":2}}`
+		respBody := `{"id":"resp_1","model":"gpt-5.6","status":"completed","usage":{"input_tokens":10,"output_tokens":2}}`
 		contentType := "application/json"
 		if account.Type == AccountTypeOAuth {
-			respBody = `data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2}}}` + "\n\n"
+			respBody = `data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.6","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2}}}` + "\n\n"
 			contentType = "text/event-stream"
 		}
 		upstream := &httpUpstreamRecorder{
@@ -249,7 +249,7 @@ func TestOpenAIGatewayService_PromptCacheRetentionAndOptionsPreservation(t *test
 		return upstream.lastBody
 	}
 
-	reqBody := []byte(`{"model":"gpt-5.4","stream":false,"prompt_cache_retention":"24h","prompt_cache_options":{"ttl":"12h"},"safety_identifier":"sid-1","input":[{"type":"message","role":"user","content":"hi"}]}`)
+	reqBody := []byte(`{"model":"gpt-5.6","stream":false,"prompt_cache_retention":"24h","prompt_cache_options":{"ttl":"12h"},"safety_identifier":"sid-1","input":[{"type":"message","role":"user","content":"hi"}]}`)
 
 	t.Run("responses official OpenAI APIKey (default base_url) preserves retention and options", func(t *testing.T) {
 		account := &Account{
@@ -315,7 +315,7 @@ func TestOpenAIGatewayService_PromptCacheRetentionAndOptionsPreservation(t *test
 			resp: &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-				Body:       io.NopCloser(strings.NewReader(`data: {"type":"response.completed","response":{"id":"resp_cc","model":"gpt-5.4","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":2}}}` + "\n\n")),
+				Body:       io.NopCloser(strings.NewReader(`data: {"type":"response.completed","response":{"id":"resp_cc","model":"gpt-5.6","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":2}}}` + "\n\n")),
 			},
 		}
 		cfg := &config.Config{}
@@ -332,7 +332,7 @@ func TestOpenAIGatewayService_PromptCacheRetentionAndOptionsPreservation(t *test
 	}
 
 	t.Run("chat/completions responses-shape preserves retention and options for official OpenAI APIKey and strips for Codex OAuth", func(t *testing.T) {
-		cursorBody := []byte(`{"model":"gpt-5.4","stream":false,"prompt_cache_retention":"24h","prompt_cache_options":{"ttl":"12h"},"safety_identifier":"sid","input":[{"role":"user","content":"hi"}]}`)
+		cursorBody := []byte(`{"model":"gpt-5.6","stream":false,"prompt_cache_retention":"24h","prompt_cache_options":{"ttl":"12h"},"safety_identifier":"sid","input":[{"role":"user","content":"hi"}]}`)
 		officialAPIKey := &Account{
 			ID: 5, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
 			Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
@@ -353,7 +353,8 @@ func TestOpenAIGatewayService_PromptCacheRetentionAndOptionsPreservation(t *test
 	})
 
 	t.Run("chat/completions standard body preserves retention and options for official OpenAI APIKey and strips for Codex OAuth", func(t *testing.T) {
-		ccBody := []byte(`{"model":"gpt-5.4","stream":false,"prompt_cache_retention":"24h","prompt_cache_options":{"ttl":"12h"},"messages":[{"role":"user","content":"hi"}]}`)
+		// Chat Completions 的 prompt_cache_options.ttl 只接受 30m（12h 仅 Responses 支持）。
+		ccBody := []byte(`{"model":"gpt-5.6","stream":false,"prompt_cache_retention":"24h","prompt_cache_options":{"ttl":"30m"},"messages":[{"role":"user","content":"hi"}]}`)
 		officialAPIKey := &Account{
 			ID: 7, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
 			Credentials: map[string]any{"api_key": "sk-test"},
@@ -361,7 +362,7 @@ func TestOpenAIGatewayService_PromptCacheRetentionAndOptionsPreservation(t *test
 		}
 		outAPIKey := runChatCompletionsForward(t, officialAPIKey, ccBody)
 		require.Equal(t, "24h", gjson.GetBytes(outAPIKey, "prompt_cache_retention").String())
-		require.Equal(t, "12h", gjson.GetBytes(outAPIKey, "prompt_cache_options.ttl").String())
+		require.Equal(t, "30m", gjson.GetBytes(outAPIKey, "prompt_cache_options.ttl").String())
 
 		oauthAccount := &Account{
 			ID: 8, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
@@ -443,4 +444,39 @@ func TestOpenAIGatewayService_BindStickySessionExtendsTTLFromRequestRetention(t 
 	require.Equal(t, openaiStickySessionTTL, runCase([]byte(`{"model":"gpt-5.4","input":"hello"}`)))
 	require.Equal(t, 12*time.Hour, runCase([]byte(`{"model":"gpt-5.4","prompt_cache_options":{"ttl":"12h"},"input":"hello"}`)))
 	require.Equal(t, 24*time.Hour, runCase([]byte(`{"model":"gpt-5.4","prompt_cache_retention":"24h","input":"hello"}`)))
+}
+
+// WS 首帧把请求包在 response.create 的 response 里：长 retention 必须能解析出来，
+// 并附到实际用于调度与绑定的 ctx（不是 c.Request.Context()）。
+func TestOpenAIStickyRetentionTTL_WSFirstFrameEnvelope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	frames := map[string]time.Duration{
+		`{"type":"response.create","response":{"model":"gpt-5.6","prompt_cache_retention":"24h","input":"hi"}}`:       24 * time.Hour,
+		`{"type":"response.create","response":{"model":"gpt-5.6","prompt_cache_options":{"ttl":"12h"},"input":"hi"}}`: 12 * time.Hour,
+		`{"type":"response.create","model":"gpt-5.6","prompt_cache_retention":"24h","input":"hi"}`:                    24 * time.Hour,
+		`{"type":"response.create","response":{"model":"gpt-5.6","prompt_cache_options":{"ttl":"30m"},"input":"hi"}}`: 30 * time.Minute,
+		`{"type":"response.create","response":{"model":"gpt-5.6","input":"hi"}}`:                                      0,
+	}
+	for frame, want := range frames {
+		require.Equal(t, want, resolveOpenAIStickyRetentionTTLFromBody([]byte(frame)), frame)
+	}
+
+	cache := &stickyTTLRecorderCache{}
+	svc := &OpenAIGatewayService{cache: cache, cfg: &config.Config{}}
+	groupID := int64(7)
+	firstFrame := []byte(`{"type":"response.create","response":{"model":"gpt-5.6","prompt_cache_retention":"24h","input":"hi"}}`)
+
+	// WS 入口的调度 ctx 独立于 gin 请求 ctx：不显式附加时拿不到长 TTL。
+	schedulingCtx := context.Background()
+	require.Equal(t, openaiStickySessionTTL, svc.openAIWSSessionStickyTTLForContext(schedulingCtx))
+
+	schedulingCtx = WithOpenAIStickyRetentionTTLFromBody(schedulingCtx, firstFrame)
+	require.Equal(t, 24*time.Hour, svc.openAIStickySessionTTLForContext(schedulingCtx))
+	require.NoError(t, svc.BindStickySession(schedulingCtx, &groupID, "ws-session-hash", 42))
+	require.Equal(t, []time.Duration{24 * time.Hour}, cache.setTTLs)
+
+	// 未声明长 retention 的首帧不改 ctx。
+	plain := context.Background()
+	require.Equal(t, plain, WithOpenAIStickyRetentionTTLFromBody(plain, []byte(`{"type":"response.create","response":{"model":"gpt-5.6","input":"hi"}}`)))
 }

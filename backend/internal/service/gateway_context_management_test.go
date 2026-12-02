@@ -204,9 +204,15 @@ func TestComputeFinalAnthropicBeta_OAuthMimic_Haiku_IncludesFullClaudeCodeBetas(
 	require.True(t, ok)
 	// 4 代用去掉 per-turn-control 的列表（2.1.330 真机）。
 	want := claude.ClaudeCodeMimicryBetasForModel("claude-haiku-4-5")
-	require.Equal(t, strings.Join(want, ","), final)
+	// extended-cache-ttl 跟最终出站 body 走：没有 1h 断点时缺席，其余集合与顺序不变。
+	require.Equal(t, strings.Join(dropBetaTokens(want, claude.BetaExtendedCacheTTL), ","), final)
+
+	body1h := []byte(`{"model":"claude-haiku-4-5","thinking":{"type":"enabled","budget_tokens":1024},"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","ttl":"1h"}}]}`)
+	final1h, ok := s.computeFinalAnthropicBeta("oauth", true, "claude-haiku-4-5", http.Header{}, body1h, nil)
+	require.True(t, ok)
+	require.Equal(t, strings.Join(want, ","), final1h)
 	for _, beta := range want {
-		require.Truef(t, anthropicBetaTokensContains(final, beta),
+		require.Truef(t, anthropicBetaTokensContains(final1h, beta),
 			"OAuth mimic Haiku 必须包含完整 Claude Code beta 集合，缺少 %s", beta)
 	}
 }

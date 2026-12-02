@@ -393,7 +393,7 @@ var claudeVersionRe = regexp.MustCompile(`claude-(?:haiku|sonnet|opus)-(\d+)(?:[
 // Claude 4.5+ 支持 cache_control 中的 ttl 字段（"5m" 和 "1h"）
 func isBedrockClaude45OrNewer(modelID string) bool {
 	lower := strings.ToLower(modelID)
-	if isBedrockFable5(lower) {
+	if isBedrockFable5(lower) || isBedrockMythos5(lower) {
 		return true
 	}
 	matches := claudeVersionRe.FindStringSubmatch(lower)
@@ -403,6 +403,11 @@ func isBedrockClaude45OrNewer(modelID string) bool {
 	major, _ := strconv.Atoi(matches[1])
 	minor, _ := strconv.Atoi(matches[2])
 	return major > 4 || (major == 4 && minor >= 5)
+}
+
+// isBedrockMythos5 识别 Mythos 5.x：claudeVersionRe 只认 haiku/sonnet/opus 家族。
+func isBedrockMythos5(modelID string) bool {
+	return strings.Contains(strings.ToLower(modelID), "claude-mythos-5")
 }
 
 // sanitizeBedrockCacheControl 清理顶层、tools、system 和 messages 中 cache_control 里

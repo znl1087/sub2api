@@ -142,7 +142,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			break
 		}
 
-		candidateDigests := collectOpenAIEncryptedContentDigestsRaw(patchedBody)
+		candidateDigests := grokAttributableInvalidEncryptedContentDigests(patchedBody)
 		var retryBody []byte
 		var changed bool
 		var trimErr error
@@ -150,6 +150,11 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			retryBody, changed, trimErr = trimGrokInvalidEncryptedContentRetryBody(patchedBody)
 		} else {
 			retryBody, changed, trimErr = sanitizeGrokCompactionReplayBody(patchedBody)
+			// 重放清洗若同时改写了其他重放状态（如删除 previous_response_id、
+			// 转换 compaction 输入），失败原因无法归因到密文，不进 lineage 候选。
+			if trimErr == nil && changed && !grokRetryOnlyTrimmedEncryptedContent(patchedBody, retryBody) {
+				candidateDigests = nil
+			}
 		}
 		if trimErr != nil {
 			return nil, fmt.Errorf("prepare Grok replay decode retry: %w", trimErr)
@@ -200,10 +205,6 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		return s.handleErrorResponse(ctx, resp, c, account, patchedBody, upstreamModel)
 	}
 
-	if len(grokStrippedEncryptedDigests) > 0 {
-		s.markGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, grokStrippedEncryptedDigests)
-	}
-
 	// Attach model so rate-limit snapshots can fan out a team+model cool.
 	stateCtx := withGrokTeamRateLimitModel(ctx, upstreamModel)
 	s.updateGrokUsageFromResponse(stateCtx, account, resp.Header, resp.StatusCode)
@@ -243,6 +244,12 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		searchCount = nonStreamResult.searchCount
 		imageCount = nonStreamResult.imageCount
 		imageOutputSizes = nonStreamResult.imageOutputSizes
+	}
+
+	// 仅在响应解析确认成功后才落 lineage：HTTP 200 上的流内 response.failed
+	// 会在上面以 error 返回，不能留下毒化记录。
+	if len(grokStrippedEncryptedDigests) > 0 {
+		s.markGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, grokStrippedEncryptedDigests)
 	}
 
 	if usage == nil {
@@ -519,9 +526,11 @@ func trimGrokInvalidEncryptedContentRetryBody(body []byte) ([]byte, bool, error)
 }
 
 // grokInvalidEncryptedContentLineageKey scopes poisoned encrypted_content
-// memory per Grok account + session/cache identity so an un-decodable blob
-// rejected on one account is proactively stripped on subsequent turns without
-// discarding newly returned valid reasoning ciphertext or affecting other accounts.
+// memory per downstream API key + Grok account + session/cache identity so an
+// un-decodable blob rejected on one account is proactively stripped on
+// subsequent turns without affecting other tenants or accounts.
+// 无有效下游 apiKeyID 时 fail-closed（返回空串，不读不写）；/responses/compact
+// 是合成的摘要回合，不参与 lineage，避免污染或复用普通对话会话的记录。
 func (s *OpenAIGatewayService) grokInvalidEncryptedContentLineageKey(
 	c *gin.Context,
 	account *Account,
@@ -530,6 +539,10 @@ func (s *OpenAIGatewayService) grokInvalidEncryptedContentLineageKey(
 	body []byte,
 ) string {
 	if account == nil || account.ID <= 0 {
+		return ""
+	}
+	apiKeyID := getAPIKeyIDFromContext(c)
+	if apiKeyID <= 0 || isOpenAIResponsesCompactPath(c) {
 		return ""
 	}
 	sessionKey := strings.TrimSpace(grokCacheIdentity)
@@ -542,7 +555,35 @@ func (s *OpenAIGatewayService) grokInvalidEncryptedContentLineageKey(
 	if sessionKey == "" {
 		return ""
 	}
-	return fmt.Sprintf("grok:%d:%s", account.ID, sessionKey)
+	return fmt.Sprintf("grok:k%d:a%d:%s", apiKeyID, account.ID, sessionKey)
+}
+
+// grokAttributableInvalidEncryptedContentDigests 返回可被明确归因为失效的密文
+// 摘要：仅当请求只携带一个不同的 encrypted_content 时成立。混合历史（多个不同
+// 密文）里无法判断上游拒绝的是哪一个，全部标记会在下一轮误删合法密文并破坏
+// 前缀缓存，此时返回 nil（本轮仍剥离重试，但不落 lineage）。
+func grokAttributableInvalidEncryptedContentDigests(body []byte) []string {
+	only := ""
+	for _, digest := range collectOpenAIEncryptedContentDigestsRaw(body) {
+		if only == "" {
+			only = digest
+			continue
+		}
+		if digest != only {
+			return nil
+		}
+	}
+	if only == "" {
+		return nil
+	}
+	return []string{only}
+}
+
+// grokRetryOnlyTrimmedEncryptedContent 判断重试体相对原请求是否只剥离了密文，
+// 没有夹带其他重放状态改写。
+func grokRetryOnlyTrimmedEncryptedContent(body, retryBody []byte) bool {
+	trimmedOnly, changed, err := trimGrokInvalidEncryptedContentRetryBody(body)
+	return err == nil && changed && bytes.Equal(trimmedOnly, retryBody)
 }
 
 func (s *OpenAIGatewayService) stripGrokInvalidEncryptedContentLineage(

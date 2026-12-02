@@ -471,13 +471,18 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// Prefer explicit decrypt errors; also strip once on any 400 when the
 		// outbound body still carries reasoning.encrypted_content (account
 		// switch often returns opaque "Upstream error: 400").
-		shouldStrip := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) ||
-			requestHasGrokEncryptedReasoning(responsesBody)
+		explicitDecryptError := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) ||
+			isGrokCompactionReplayDecodeError(resp.StatusCode, respBody)
+		shouldStrip := explicitDecryptError || requestHasGrokEncryptedReasoning(responsesBody)
 		if !shouldStrip {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
 		}
-		candidateDigests := collectOpenAIEncryptedContentDigestsRaw(responsesBody)
+		// 泛 400 回退只做本轮剥离重试：没有明确的解密错误就不能把密文记为失效。
+		var candidateDigests []string
+		if explicitDecryptError {
+			candidateDigests = grokAttributableInvalidEncryptedContentDigests(responsesBody)
+		}
 		retryBody, changed, trimErr := trimGrokInvalidEncryptedContentRetryBody(responsesBody)
 		if trimErr != nil {
 			return nil, fmt.Errorf("prepare Grok invalid encrypted_content retry: %w", trimErr)
@@ -538,9 +543,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// Non-failover error: return Anthropic-formatted error to client
 		return s.handleAnthropicErrorResponse(resp, c, account, billingModel)
 	}
-	if account.Platform == PlatformGrok && len(grokStrippedEncryptedDigests) > 0 {
-		s.markGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, grokStrippedEncryptedDigests)
-	}
 	if account.Platform == PlatformGrok && account.Type == AccountTypeOAuth && !account.IsShadow() {
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)
 	}
@@ -573,6 +575,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	// Propagate ServiceTier and ReasoningEffort to result for billing
 	if handleErr == nil && result != nil {
+		// 仅在响应解析确认成功后才落 lineage：HTTP 200 上的流内 response.failed
+		// 走 handleErr，不能留下毒化记录。
+		if account.Platform == PlatformGrok && len(grokStrippedEncryptedDigests) > 0 {
+			s.markGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, grokStrippedEncryptedDigests)
+		}
 		if compatContinuationEnabled && promptCacheKey != "" && result.ResponseID != "" {
 			s.bindOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey, result.ResponseID)
 		}

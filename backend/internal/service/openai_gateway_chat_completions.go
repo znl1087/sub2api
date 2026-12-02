@@ -246,19 +246,18 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		// it from ChatCompletionsRequest and drops unknown fields naturally),
 		// we must filter these fields explicitly here — otherwise the upstream
 		// rejects the request with "Unsupported parameter: ...".
-		preservePromptCacheRetention := shouldPreserveOpenAIPromptCacheRetention(account)
 		for _, field := range cursorResponsesUnsupportedFields {
-			if preservePromptCacheRetention && field == "prompt_cache_retention" {
+			if field == "prompt_cache_retention" {
+				// 交给下面的共用 prompt cache 出站规则按账号决定。
 				continue
 			}
 			if stripped, derr := sjson.DeleteBytes(responsesBody, field); derr == nil {
 				responsesBody = stripped
 			}
 		}
-		if !preservePromptCacheRetention && gjson.GetBytes(responsesBody, "prompt_cache_options").Exists() {
-			if stripped, derr := sjson.DeleteBytes(responsesBody, "prompt_cache_options"); derr == nil {
-				responsesBody = stripped
-			}
+		responsesBody, err = filterOpenAIPromptCacheFieldsForUpstream(responsesBody, account, openAIPromptCacheOutboundResponses)
+		if err != nil {
+			return nil, fmt.Errorf("filter prompt cache fields in responses-shape body: %w", err)
 		}
 		var normalizedServiceTier string
 		responsesBody, normalizedServiceTier, err = normalizeResponsesBodyServiceTier(responsesBody)
@@ -283,14 +282,14 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 		}
 		responsesReq.Model = upstreamModel
-		if !shouldPreserveOpenAIPromptCacheRetention(account) {
-			responsesReq.PromptCacheRetention = ""
-			responsesReq.PromptCacheOptions = nil
-		}
 		normalizeResponsesRequestServiceTier(responsesReq)
 		responsesBody, err = json.Marshal(responsesReq)
 		if err != nil {
 			return nil, fmt.Errorf("marshal responses request: %w", err)
+		}
+		responsesBody, err = filterOpenAIPromptCacheFieldsForUpstream(responsesBody, account, openAIPromptCacheOutboundResponses)
+		if err != nil {
+			return nil, fmt.Errorf("filter prompt cache fields: %w", err)
 		}
 		// responsesReq lives until billing after the stream; only its scalar
 		// fields are read from here on, so drop the body-sized input.
