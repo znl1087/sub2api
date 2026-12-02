@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -223,19 +225,190 @@ func TestForwardGrokResponses_CompactNeitherReadsNorWritesLineage(t *testing.T) 
 	})
 }
 
-// 重放清洗若连带删除了 previous_response_id，失败原因无法归因到密文。
-func TestGrokRetryOnlyTrimmedEncryptedContent(t *testing.T) {
-	body := []byte(`{"model":"grok-4.5","previous_response_id":"resp_prev","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"s"}],"encrypted_content":"cipher"},{"type":"message","role":"user","content":"hi"}]}`)
+// lineage 候选要求重试体相对原请求只少了密文本身：连带删除 previous_response_id
+// 或 content:null 的清理都可能才是请求恢复的原因，不能归因到密文。
+func TestGrokLineageCandidateRequiresCipherOnlyDiff(t *testing.T) {
+	trim := func(t *testing.T, body string) []byte {
+		t.Helper()
+		trimmed, changed, err := trimGrokInvalidEncryptedContentRetryBody([]byte(body))
+		require.NoError(t, err)
+		require.True(t, changed)
+		return trimmed
+	}
+	digest := []string{openAIEncryptedContentDigest("cipher")}
 
-	sanitized, changed, err := sanitizeGrokCompactionReplayBody(body)
+	plain := `{"model":"grok-4.5","previous_response_id":"resp_prev","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"s"}],"encrypted_content":"cipher"},{"type":"message","role":"user","content":"hi"}]}`
+	require.Equal(t, digest, grokLineageCandidateDigests([]byte(plain), trim(t, plain)), "只剥密文时可归因")
+
+	sanitized, changed, err := sanitizeGrokCompactionReplayBody([]byte(plain))
 	require.NoError(t, err)
 	require.True(t, changed)
-	require.False(t, grokRetryOnlyTrimmedEncryptedContent(body, sanitized), "同时删了 previous_response_id 不算纯密文剥离")
+	require.Nil(t, grokLineageCandidateDigests([]byte(plain), sanitized), "同时删了 previous_response_id 不可归因")
 
-	trimmed, changed, err := trimGrokInvalidEncryptedContentRetryBody(body)
-	require.NoError(t, err)
-	require.True(t, changed)
-	require.True(t, grokRetryOnlyTrimmedEncryptedContent(body, trimmed))
+	sameItemNull := `{"model":"grok-4.5","input":[{"type":"reasoning","content":null,"summary":[{"type":"summary_text","text":"s"}],"encrypted_content":"cipher"},{"type":"message","role":"user","content":"hi"}]}`
+	require.Nil(t, grokLineageCandidateDigests([]byte(sameItemNull), trim(t, sameItemNull)), "同项的 content:null 被一并清理时不可归因")
+
+	otherItemNull := `{"model":"grok-4.5","input":[{"type":"reasoning","content":null,"summary":[{"type":"summary_text","text":"other"}]},{"type":"reasoning","summary":[{"type":"summary_text","text":"s"}],"encrypted_content":"cipher"},{"type":"message","role":"user","content":"hi"}]}`
+	require.Nil(t, grokLineageCandidateDigests([]byte(otherItemNull), trim(t, otherItemNull)), "其他项的 content:null 被清理时不可归因")
+
+	skeleton := `{"model":"grok-4.5","input":[{"type":"reasoning","encrypted_content":"cipher"},{"type":"message","role":"user","content":"hi"}]}`
+	require.Equal(t, digest, grokLineageCandidateDigests([]byte(skeleton), trim(t, skeleton)), "剥密文后只剩空骨架而整项删除仍属纯密文剥离")
+
+	compaction := `{"model":"grok-4.5","input":[{"type":"compaction","encrypted_content":"cipher"},{"type":"message","role":"user","content":"hi"}]}`
+	require.Equal(t, digest, grokLineageCandidateDigests([]byte(compaction), trim(t, compaction)))
+}
+
+const grokLineageBroadReplayErrorBody = `{"error":{"message":"Failed to deserialize response history: invalid summary item"}}`
+
+// 只提到 history / summary 的宽泛重放解码错误不是对密文的明确拒绝：两条入口都
+// 保留单次重试，但不写 lineage。
+func TestGrokBroadReplayDecodeErrorRetriesWithoutRecordingLineage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	require.True(t, isGrokCompactionReplayDecodeError(http.StatusBadRequest, []byte(grokLineageBroadReplayErrorBody)), "前提：属于宽泛重放解码错误")
+	require.False(t, isGrokInvalidEncryptedContentResponse(http.StatusBadRequest, []byte(grokLineageBroadReplayErrorBody)), "前提：不是明确的密文拒绝")
+
+	t.Run("responses", func(t *testing.T) {
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			grokLineageJSONResponse(http.StatusBadRequest, grokLineageBroadReplayErrorBody),
+			grokLineageOKResponse("resp_1"),
+			grokLineageOKResponse("resp_2"),
+		}}
+		svc := grokLineageTestService(upstream)
+		account := grokLineageTestAccount(38)
+		// 没有 previous_response_id / content:null，重试体与纯密文剥离完全一致：
+		// 不写 lineage 只能是因为错误类别本身不够明确。
+		turn := `{"model":"grok-4.5","stream":false,"prompt_cache_key":"sess-broad","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"s"}],"encrypted_content":"maybe-fine-cipher"},{"type":"message","role":"user","content":"hi"}]}`
+
+		require.NoError(t, grokLineageResponsesTurn(t, svc, account, "/v1/responses", 88, turn, false))
+		require.Len(t, upstream.bodies, 2, "宽泛重放错误仍做一次重试")
+		require.NotContains(t, string(upstream.bodies[1]), "maybe-fine-cipher")
+		require.False(t, grokLineageHasRecords(svc), "宽泛重放错误不得写入 lineage")
+
+		require.NoError(t, grokLineageResponsesTurn(t, svc, account, "/v1/responses", 88, turn, false))
+		require.Contains(t, string(upstream.bodies[2]), "maybe-fine-cipher", "下一轮密文必须原样发出")
+	})
+
+	t.Run("messages", func(t *testing.T) {
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			grokLineageJSONResponse(http.StatusBadRequest, grokLineageBroadReplayErrorBody),
+			grokTestSSEResponse("resp_turn1", "grok-4.5", ""),
+			grokTestSSEResponse("resp_turn2", "grok-4.5", ""),
+		}}
+		svc := grokLineageTestService(upstream)
+		account := grokLineageTestAccount(39)
+
+		require.NoError(t, grokLineageMessagesTurn(t, svc, account, "maybe-fine-sig"))
+		require.Len(t, upstream.bodies, 2, "宽泛重放错误仍做一次重试")
+		require.NotContains(t, string(upstream.bodies[1]), "maybe-fine-sig")
+		require.False(t, grokLineageHasRecords(svc), "宽泛重放错误不得写入 lineage")
+
+		require.NoError(t, grokLineageMessagesTurn(t, svc, account, "maybe-fine-sig"))
+		require.Contains(t, string(upstream.bodies[2]), "maybe-fine-sig", "下一轮密文必须原样发出")
+	})
+}
+
+// grokLineageMessagesTurn 发一轮非流式 /v1/messages（上游恒为 SSE，走 buffered 分支），
+// 历史里带一个 thinking signature（转换后即 reasoning.encrypted_content）。
+func grokLineageMessagesTurn(t *testing.T, svc *OpenAIGatewayService, account *Account, signature string) error {
+	t.Helper()
+	metadata := `{"user_id":"{\"device_id\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"account_uuid\":\"\",\"session_id\":\"33333333-3333-4333-8333-333333333333\"}"}`
+	body := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"metadata":` + metadata + `,"stream":false,"messages":[
+		{"role":"user","content":"turn 1"},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"old","signature":"` + signature + `"},{"type":"text","text":"answer 1"}]},
+		{"role":"user","content":"follow up 1"}
+	]}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("api_key", &APIKey{ID: 77})
+	_, err := svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "grok-4.5")
+	return err
+}
+
+// HTTP 200 + usage 不代表成功：非流式 JSON 的顶层 status 为 failed / incomplete，
+// 或带 error 时，重试并没有被确认成功，不得写入 lineage。
+func TestForwardGrokResponses_NonStreamFailedJSONDoesNotRecordLineage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for name, failedJSON := range map[string]string{
+		"status failed with usage": `{"id":"resp_failed","model":"grok-4.5","status":"failed","error":{"code":"server_error","message":"upstream exploded"},"output":[],"usage":{"input_tokens":10,"output_tokens":0}}`,
+		"status failed null error": `{"id":"resp_failed","model":"grok-4.5","status":"failed","error":null,"output":[],"usage":{"input_tokens":10,"output_tokens":0}}`,
+		"status incomplete":        `{"id":"resp_incomplete","model":"grok-4.5","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":10,"output_tokens":2}}`,
+		"completed but error set":  `{"id":"resp_err","model":"grok-4.5","status":"completed","error":{"code":"server_error","message":"boom"},"output":[],"usage":{"input_tokens":10,"output_tokens":0}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				grokLineageJSONResponse(http.StatusBadRequest, grokLineageDecryptErrorBody),
+				grokLineageJSONResponse(http.StatusOK, failedJSON),
+				grokLineageOKResponse("resp_2"),
+			}}
+			svc := grokLineageTestService(upstream)
+			account := grokLineageTestAccount(40)
+			turn := `{"model":"grok-4.5","stream":false,"prompt_cache_key":"sess-json-failed","input":[{"type":"reasoning","encrypted_content":"maybe-fine-cipher"},{"type":"message","role":"user","content":"hi"}]}`
+
+			_ = grokLineageResponsesTurn(t, svc, account, "/v1/responses", 88, turn, false)
+			require.Len(t, upstream.bodies, 2)
+			require.False(t, grokLineageHasRecords(svc), "失败的 JSON 响应不得写入 lineage")
+
+			require.NoError(t, grokLineageResponsesTurn(t, svc, account, "/v1/responses", 88, turn, false))
+			require.Contains(t, string(upstream.bodies[2]), "maybe-fine-cipher", "未确认失效的密文下一轮必须原样发出")
+		})
+	}
+}
+
+func TestOpenAIResponseJSONCompleted(t *testing.T) {
+	require.True(t, openAIResponseJSONCompleted([]byte(`{"status":"completed","usage":{}}`)))
+	require.True(t, openAIResponseJSONCompleted([]byte(`{"status":"completed","error":null}`)))
+	require.False(t, openAIResponseJSONCompleted([]byte(`{"status":"failed","usage":{}}`)))
+	require.False(t, openAIResponseJSONCompleted([]byte(`{"status":"incomplete","usage":{}}`)))
+	require.False(t, openAIResponseJSONCompleted([]byte(`{"status":"completed","error":{"message":"x"}}`)))
+	require.False(t, openAIResponseJSONCompleted([]byte(`{"usage":{}}`)), "缺 status 不算确认成功")
+}
+
+// buffered SSE 的终端事件类型才是权威：response.failed 即使嵌套 response 缺 status，
+// 也不能当作成功，更不能写入 lineage。
+func TestForwardAsAnthropic_BufferedResponseFailedWithoutStatusDoesNotRecordLineage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	failedSSE := `data: {"type":"response.failed","response":{"id":"resp_failed","object":"response","model":"grok-4.5","output":[],"usage":{"input_tokens":10,"output_tokens":0,"total_tokens":10}}}` + "\n\n" + "data: [DONE]\n\n"
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		grokLineageJSONResponse(http.StatusBadRequest, grokLineageDecryptErrorBody),
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(failedSSE)),
+		},
+		grokTestSSEResponse("resp_turn2", "grok-4.5", ""),
+	}}
+	svc := grokLineageTestService(upstream)
+	account := grokLineageTestAccount(46)
+
+	require.Error(t, grokLineageMessagesTurn(t, svc, account, "maybe-fine-sig"), "缺 status 的 response.failed 必须按失败处理")
+	require.Len(t, upstream.bodies, 2)
+	require.False(t, grokLineageHasRecords(svc), "buffered response.failed 不得写入 lineage")
+
+	require.NoError(t, grokLineageMessagesTurn(t, svc, account, "maybe-fine-sig"))
+	require.Contains(t, string(upstream.bodies[2]), "maybe-fine-sig", "未确认失效的密文下一轮必须原样发出")
+}
+
+func TestOpenAICompatTerminalResponsePreservesFailedTerminalType(t *testing.T) {
+	parse := func(t *testing.T, payload string) *apicompat.ResponsesResponse {
+		t.Helper()
+		var event apicompat.ResponsesStreamEvent
+		require.NoError(t, json.Unmarshal([]byte(payload), &event))
+		return openAICompatTerminalResponse(&event, []byte(payload))
+	}
+
+	missingStatus := parse(t, `{"type":"response.failed","response":{"id":"resp_1","output":[]}}`)
+	require.NotNil(t, missingStatus)
+	require.Equal(t, "failed", missingStatus.Status)
+	require.NotNil(t, missingStatus.Error)
+	require.Equal(t, "resp_1", missingStatus.ID)
+
+	wrongStatus := parse(t, `{"type":"response.failed","response":{"id":"resp_2","status":"completed","output":[]}}`)
+	require.Equal(t, "failed", wrongStatus.Status)
+
+	completed := parse(t, `{"type":"response.completed","response":{"id":"resp_3","status":"completed","output":[]}}`)
+	require.Equal(t, "completed", completed.Status)
+	require.Nil(t, completed.Error)
 }
 
 // /v1/messages 的泛 400 回退（上游没有给出明确解密错误）只做本轮剥离重试，

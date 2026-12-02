@@ -471,17 +471,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// Prefer explicit decrypt errors; also strip once on any 400 when the
 		// outbound body still carries reasoning.encrypted_content (account
 		// switch often returns opaque "Upstream error: 400").
-		explicitDecryptError := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) ||
-			isGrokCompactionReplayDecodeError(resp.StatusCode, respBody)
-		shouldStrip := explicitDecryptError || requestHasGrokEncryptedReasoning(responsesBody)
+		invalidEncryptedContent := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody)
+		shouldStrip := invalidEncryptedContent || requestHasGrokEncryptedReasoning(responsesBody)
 		if !shouldStrip {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
-		}
-		// 泛 400 回退只做本轮剥离重试：没有明确的解密错误就不能把密文记为失效。
-		var candidateDigests []string
-		if explicitDecryptError {
-			candidateDigests = grokAttributableInvalidEncryptedContentDigests(responsesBody)
 		}
 		retryBody, changed, trimErr := trimGrokInvalidEncryptedContentRetryBody(responsesBody)
 		if trimErr != nil {
@@ -491,7 +485,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
 		}
-		grokStrippedEncryptedDigests = candidateDigests
+		// 泛 400 与宽泛的重放解码错误只做本轮剥离重试；只有上游明确拒绝密文
+		// 本身时，才可能把它记为失效。
+		if invalidEncryptedContent {
+			grokStrippedEncryptedDigests = grokLineageCandidateDigests(responsesBody, retryBody)
+		}
 		responsesBody = retryBody
 		logger.L().Info("openai messages: retrying after stripping invalid Grok encrypted_content",
 			zap.Int64("account_id", account.ID),
@@ -802,22 +800,39 @@ func openAICompatTerminalResponse(event *apicompat.ResponsesStreamEvent, payload
 	if event == nil {
 		return nil
 	}
-	if event.Response != nil {
-		return event.Response
-	}
+	failedTerminal := false
 	switch strings.TrimSpace(event.Type) {
 	case "response.failed", "error":
-		message := extractOpenAISSEErrorMessage(payload)
-		if message == "" {
-			message = "Upstream response failed"
+		failedTerminal = true
+	}
+	if event.Response != nil {
+		if !failedTerminal || strings.TrimSpace(event.Response.Status) == "failed" {
+			return event.Response
 		}
-		return &apicompat.ResponsesResponse{
-			Status: "failed",
-			Error:  &apicompat.ResponsesError{Code: event.Code, Message: message},
+		// 终端事件类型才是权威：嵌套 response 缺 status（或写成别的值）也不能
+		// 被后续按成功处理。
+		failed := *event.Response
+		failed.Status = "failed"
+		if failed.Error == nil {
+			failed.Error = openAICompatTerminalError(event, payload)
 		}
-	default:
+		return &failed
+	}
+	if !failedTerminal {
 		return nil
 	}
+	return &apicompat.ResponsesResponse{
+		Status: "failed",
+		Error:  openAICompatTerminalError(event, payload),
+	}
+}
+
+func openAICompatTerminalError(event *apicompat.ResponsesStreamEvent, payload []byte) *apicompat.ResponsesError {
+	message := extractOpenAISSEErrorMessage(payload)
+	if message == "" {
+		message = "Upstream response failed"
+	}
+	return &apicompat.ResponsesError{Code: event.Code, Message: message}
 }
 
 func openAICompatBufferedPriorModel(event *apicompat.ResponsesStreamEvent) (string, bool) {

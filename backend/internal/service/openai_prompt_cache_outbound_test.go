@@ -90,6 +90,54 @@ func TestFilterOpenAIPromptCacheFieldsForUpstream(t *testing.T) {
 		require.Equal(t, "implicit", gjson.GetBytes(out, "prompt_cache_options.mode").String())
 	})
 
+	t.Run("official chat whitelists mode and ttl only", func(t *testing.T) {
+		in := []byte(`{"model":"gpt-5.6","prompt_cache_options":{"mode":"implicit","ttl":"30m","prewarm":true,"comparison_response_id":"resp_cmp"}}`)
+		out, err := filterOpenAIPromptCacheFieldsForUpstream(in, official, openAIPromptCacheOutboundChatCompletions)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"mode":"implicit","ttl":"30m"}`, gjson.GetBytes(out, "prompt_cache_options").Raw)
+
+		// Responses 是这组字段的原生端点，专属键原样保留。
+		out, err = filterOpenAIPromptCacheFieldsForUpstream(in, official, openAIPromptCacheOutboundResponses)
+		require.NoError(t, err)
+		require.True(t, gjson.GetBytes(out, "prompt_cache_options.prewarm").Bool())
+		require.Equal(t, "resp_cmp", gjson.GetBytes(out, "prompt_cache_options.comparison_response_id").String())
+	})
+
+	t.Run("official chat emits only the canonical 30m ttl", func(t *testing.T) {
+		for raw, want := range map[string]string{`"30M"`: "30m", `" 30m "`: "30m", `"30m"`: "30m", `"12H"`: "", `"5m"`: "", `1800`: "", `null`: ""} {
+			in := []byte(`{"model":"gpt-5.6","prompt_cache_options":{"mode":"implicit","ttl":` + raw + `}}`)
+			out, err := filterOpenAIPromptCacheFieldsForUpstream(in, official, openAIPromptCacheOutboundChatCompletions)
+			require.NoError(t, err)
+			ttl := gjson.GetBytes(out, "prompt_cache_options.ttl")
+			if want == "" {
+				require.False(t, ttl.Exists(), "ttl %s must be dropped: %s", raw, out)
+			} else {
+				require.Equal(t, want, ttl.String(), "ttl %s must be normalized", raw)
+			}
+			require.Equal(t, "implicit", gjson.GetBytes(out, "prompt_cache_options.mode").String())
+		}
+	})
+
+	t.Run("official chat removes options with nothing left or a non-object value", func(t *testing.T) {
+		for _, raw := range []string{`{"prewarm":true}`, `{"ttl":"30M ","prewarm":true,"mode":7}`, `"30m"`, `[]`} {
+			in := []byte(`{"model":"gpt-5.6","prompt_cache_options":` + raw + `}`)
+			out, err := filterOpenAIPromptCacheFieldsForUpstream(in, official, openAIPromptCacheOutboundChatCompletions)
+			require.NoError(t, err)
+			if raw == `{"ttl":"30M ","prewarm":true,"mode":7}` {
+				require.JSONEq(t, `{"ttl":"30m"}`, gjson.GetBytes(out, "prompt_cache_options").Raw)
+				continue
+			}
+			require.False(t, gjson.GetBytes(out, "prompt_cache_options").Exists(), "%s: %s", raw, out)
+		}
+	})
+
+	t.Run("native chat keeps the client's explicit mode untouched", func(t *testing.T) {
+		in := []byte(`{"model":"gpt-5.6","prompt_cache_options":{"mode":"explicit"},"messages":[{"role":"user","content":"hi"}]}`)
+		out, err := filterOpenAIPromptCacheFieldsForUpstream(in, official, openAIPromptCacheOutboundChatCompletions)
+		require.NoError(t, err)
+		require.Equal(t, "explicit", gjson.GetBytes(out, "prompt_cache_options.mode").String())
+	})
+
 	t.Run("official chat removes options left empty", func(t *testing.T) {
 		out, err := filterOpenAIPromptCacheFieldsForUpstream([]byte(`{"model":"gpt-5.6","prompt_cache_options":{"ttl":"12h"}}`), official, openAIPromptCacheOutboundChatCompletions)
 		require.NoError(t, err)
@@ -229,4 +277,99 @@ func TestForwardResponsesViaRawChatCompletions_PromptCacheFieldsFollowChatRule(t
 	t.Run("custom relay carries neither field", func(t *testing.T) {
 		requirePromptCacheFieldsStripped(t, run(t, promptCacheTestOpenAIAPIKeyAccount(73, "http://upstream.example"), "30m"))
 	})
+}
+
+// promptCacheTestResponsesToChatFallback 让一条 /v1/responses 请求走 Responses→Chat
+// 回退，返回出站 Chat 请求体。
+func promptCacheTestResponsesToChatFallback(t *testing.T, account *Account, body string) []byte {
+	t.Helper()
+	upstream := promptCacheTestJSONUpstream(promptCacheTestChatCompletionJSON)
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(body)))
+	res, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, account, []byte(body), time.Now())
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.True(t, gjson.GetBytes(upstream.lastBody, "messages").IsArray(), "出站必须是 Chat 形态")
+	return upstream.lastBody
+}
+
+// Responses→Chat 回退：Responses 专属的 prompt_cache_options 键不带到 Chat，
+// ttl 只输出规范的 "30m"。
+func TestForwardResponsesViaRawChatCompletions_PromptCacheOptionsWhitelist(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	official := func(id int64) *Account { return promptCacheTestOpenAIAPIKeyAccount(id, "") }
+
+	out := promptCacheTestResponsesToChatFallback(t, official(81),
+		`{"model":"gpt-5.6","stream":false,"prompt_cache_options":{"mode":"implicit","ttl":"30M","prewarm":true,"comparison_response_id":"resp_cmp"},"input":[{"type":"message","role":"user","content":"hi"}]}`)
+	require.JSONEq(t, `{"mode":"implicit","ttl":"30m"}`, gjson.GetBytes(out, "prompt_cache_options").Raw)
+
+	out = promptCacheTestResponsesToChatFallback(t, official(82),
+		`{"model":"gpt-5.6","stream":false,"prompt_cache_options":{"ttl":" 12h ","prewarm":true},"input":[{"type":"message","role":"user","content":"hi"}]}`)
+	require.False(t, gjson.GetBytes(out, "prompt_cache_options").Exists(), "非法 TTL 与专属键都去掉后不得留下空对象: %s", out)
+}
+
+// Responses→Chat 回退的显式缓存模式：断点随内容块保真传到 Chat；转换后一个断点都
+// 没有时不发出孤立的 mode=explicit。
+func TestForwardResponsesViaRawChatCompletions_ExplicitCacheMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	withBreakpoint := `{"model":"gpt-5.6","stream":false,"prompt_cache_options":{"mode":"explicit","ttl":"30m"},"input":[
+		{"type":"message","role":"developer","content":[{"type":"input_text","text":"stable prefix","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"doc A"},{"type":"input_text","text":"doc B","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"question"}]}
+	]}`
+
+	t.Run("official keeps explicit mode and carries breakpoints on content parts", func(t *testing.T) {
+		out := promptCacheTestResponsesToChatFallback(t, promptCacheTestOpenAIAPIKeyAccount(83, ""), withBreakpoint)
+		require.Equal(t, "explicit", gjson.GetBytes(out, "prompt_cache_options.mode").String())
+		require.Equal(t, "30m", gjson.GetBytes(out, "prompt_cache_options.ttl").String())
+
+		messages := gjson.GetBytes(out, "messages").Array()
+		require.Len(t, messages, 3)
+		require.True(t, messages[0].Get("content").IsArray(), "带断点的内容块不得被折叠为纯字符串: %s", out)
+		require.Equal(t, "stable prefix", messages[0].Get("content.0.text").String())
+		require.JSONEq(t, `{"mode":"explicit"}`, messages[0].Get("content.0.prompt_cache_breakpoint").Raw)
+
+		require.True(t, messages[1].Get("content").IsArray())
+		require.Equal(t, "doc A", messages[1].Get("content.0.text").String())
+		require.False(t, messages[1].Get("content.0.prompt_cache_breakpoint").Exists(), "断点必须留在原来的内容块上")
+		require.Equal(t, "doc B", messages[1].Get("content.1.text").String())
+		require.JSONEq(t, `{"mode":"explicit"}`, messages[1].Get("content.1.prompt_cache_breakpoint").Raw)
+
+		require.Equal(t, "question", messages[2].Get("content").String(), "没有断点的消息保持原有折叠形态")
+	})
+
+	t.Run("official drops orphan explicit mode when no breakpoint survives", func(t *testing.T) {
+		out := promptCacheTestResponsesToChatFallback(t, promptCacheTestOpenAIAPIKeyAccount(84, ""),
+			`{"model":"gpt-5.6","stream":false,"prompt_cache_options":{"mode":"explicit","ttl":"30m"},"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+		require.False(t, gjson.GetBytes(out, "prompt_cache_options.mode").Exists(), "无断点时不得发出孤立的 mode=explicit: %s", out)
+		require.Equal(t, "30m", gjson.GetBytes(out, "prompt_cache_options.ttl").String())
+
+		out = promptCacheTestResponsesToChatFallback(t, promptCacheTestOpenAIAPIKeyAccount(85, ""),
+			`{"model":"gpt-5.6","stream":false,"prompt_cache_options":{"mode":"explicit"},"input":"hi"}`)
+		require.False(t, gjson.GetBytes(out, "prompt_cache_options").Exists(), "去掉 mode 后为空对象则整体删除: %s", out)
+	})
+
+	t.Run("custom relay carries neither options nor breakpoints", func(t *testing.T) {
+		out := promptCacheTestResponsesToChatFallback(t, promptCacheTestOpenAIAPIKeyAccount(86, "http://upstream.example"), withBreakpoint)
+		requirePromptCacheFieldsStripped(t, out)
+		require.NotContains(t, string(out), "prompt_cache_breakpoint", "非官方 Chat 上游不认内容块断点字段")
+		require.Equal(t, "stable prefix", gjson.GetBytes(out, "messages.0.content").String())
+	})
+}
+
+func TestDropOrphanOpenAIChatExplicitCacheMode(t *testing.T) {
+	withBreakpoint := []byte(`{"prompt_cache_options":{"mode":"explicit"},"messages":[{"role":"user","content":[{"type":"text","text":"a","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}`)
+	out, err := dropOrphanOpenAIChatExplicitCacheMode(withBreakpoint)
+	require.NoError(t, err)
+	require.Equal(t, string(withBreakpoint), string(out))
+
+	implicit := []byte(`{"prompt_cache_options":{"mode":"implicit","ttl":"30m"},"messages":[{"role":"user","content":"a"}]}`)
+	out, err = dropOrphanOpenAIChatExplicitCacheMode(implicit)
+	require.NoError(t, err)
+	require.Equal(t, string(implicit), string(out))
+
+	out, err = dropOrphanOpenAIChatExplicitCacheMode([]byte(`{"prompt_cache_options":{"mode":"explicit","ttl":"30m"},"messages":[{"role":"user","content":[{"type":"text","text":"a","prompt_cache_breakpoint":null}]}]}`))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"ttl":"30m"}`, gjson.GetBytes(out, "prompt_cache_options").Raw)
 }

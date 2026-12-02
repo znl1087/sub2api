@@ -31,6 +31,13 @@ type ResponsesToChatOptions struct {
 	// longer provide. Return "" on a miss. A nil lookup keeps the original
 	// behavior.
 	ReasoningContentByID func(itemID string) string
+
+	// PreservePromptCacheBreakpoints carries content-part prompt_cache_breakpoint
+	// markers over to the Chat content parts. A part with a marker keeps the
+	// message content in array form, since a plain string cannot hold it. Only
+	// the official OpenAI Chat Completions API accepts the field; other chat
+	// upstreams reject it, so the default drops the markers.
+	PreservePromptCacheBreakpoints bool
 }
 
 // ResponsesToChatCompletionsRequest converts a Responses API request into a
@@ -629,7 +636,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 				content, _ = json.Marshal(text)
 			}
 		}
-		chatContent, err := responsesContentToChatContent(content, role)
+		chatContent, err := responsesContentToChatContent(content, role, opts != nil && opts.PreservePromptCacheBreakpoints)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1035,7 +1042,7 @@ func chatCompletionsBridgeRole(role string) string {
 	return role
 }
 
-func responsesContentToChatContent(raw json.RawMessage, role string) (json.RawMessage, error) {
+func responsesContentToChatContent(raw json.RawMessage, role string, preserveBreakpoints bool) (json.RawMessage, error) {
 	raw = bytesTrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
 		empty, _ := json.Marshal("")
@@ -1049,21 +1056,32 @@ func responsesContentToChatContent(raw json.RawMessage, role string) (json.RawMe
 
 	var rawParts []json.RawMessage
 	if err := json.Unmarshal(raw, &rawParts); err == nil {
-		return responsesContentPartsToChatContent(rawParts, role)
+		return responsesContentPartsToChatContent(rawParts, role, preserveBreakpoints)
 	}
 
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err == nil {
+		if preserveBreakpoints && hasPromptCacheBreakpoint(obj) {
+			return responsesContentPartsToChatContent([]json.RawMessage{raw}, role, true)
+		}
 		return chatContentFromSingleResponsesPart(rawString(obj["type"]), obj)
 	}
 
 	return raw, nil
 }
 
-func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string) (json.RawMessage, error) {
+// hasPromptCacheBreakpoint reports whether a Responses content part carries a
+// prompt_cache_breakpoint marker.
+func hasPromptCacheBreakpoint(part map[string]json.RawMessage) bool {
+	marker := bytesTrimSpace(part["prompt_cache_breakpoint"])
+	return len(marker) > 0 && string(marker) != "null"
+}
+
+func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string, preserveBreakpoints bool) (json.RawMessage, error) {
 	var textParts []string
 	var chatParts []ChatContentPart
 	hasNonText := false
+	hasBreakpoint := false
 
 	for _, rawPart := range rawParts {
 		var part map[string]json.RawMessage
@@ -1078,7 +1096,12 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 				continue
 			}
 			textParts = append(textParts, text)
-			chatParts = append(chatParts, ChatContentPart{Type: "text", Text: text})
+			chatPart := ChatContentPart{Type: "text", Text: text}
+			if preserveBreakpoints && hasPromptCacheBreakpoint(part) {
+				chatPart.PromptCacheBreakpoint = part["prompt_cache_breakpoint"]
+				hasBreakpoint = true
+			}
+			chatParts = append(chatParts, chatPart)
 		case "input_image", "image_url":
 			imageURL := rawString(part["image_url"])
 			if imageURL == "" {
@@ -1088,13 +1111,33 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 				continue
 			}
 			hasNonText = true
-			chatParts = append(chatParts, ChatContentPart{
+			chatPart := ChatContentPart{
 				Type:     "image_url",
 				ImageURL: &ChatImageURL{URL: imageURL},
-			})
+			}
+			if preserveBreakpoints && role == "user" && hasPromptCacheBreakpoint(part) {
+				chatPart.PromptCacheBreakpoint = part["prompt_cache_breakpoint"]
+				hasBreakpoint = true
+			}
+			chatParts = append(chatParts, chatPart)
 		}
 	}
 
+	if hasBreakpoint {
+		// A marker lives on a content part, so the content must stay an array
+		// instead of being folded into one string. Non-user roles accept text
+		// parts only.
+		if role == "user" {
+			return json.Marshal(chatParts)
+		}
+		textOnly := make([]ChatContentPart, 0, len(chatParts))
+		for _, chatPart := range chatParts {
+			if chatPart.Type == "text" {
+				textOnly = append(textOnly, chatPart)
+			}
+		}
+		return json.Marshal(textOnly)
+	}
 	if !hasNonText {
 		joined, _ := json.Marshal(strings.Join(textParts, "\n\n"))
 		return joined, nil

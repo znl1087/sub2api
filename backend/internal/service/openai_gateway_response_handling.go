@@ -42,6 +42,18 @@ type openaiNonStreamingResult struct {
 	imageCount       int
 	imageOutputSizes []string
 	searchCount      int
+	// completed 表示解析出的 Responses 对象明确成功完成；HTTP 200 且带 usage 的
+	// 响应仍可能是 failed / incomplete。
+	completed bool
+}
+
+// openAIResponseJSONCompleted 判断 Responses JSON 是否明确成功完成：顶层 status
+// 为 completed 且没有 error。
+func openAIResponseJSONCompleted(body []byte) bool {
+	if errNode := gjson.GetBytes(body, "error"); errNode.Exists() && errNode.Type != gjson.Null {
+		return false
+	}
+	return strings.TrimSpace(gjson.GetBytes(body, "status").String()) == "completed"
 }
 
 func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string) (*openaiStreamingResult, error) {
@@ -1804,6 +1816,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
 		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
 		searchCount:      countGrokNativeSearchCallsFromJSONBytes(body),
+		completed:        openAIResponseJSONCompleted(body),
 	}, nil
 }
 
@@ -1919,6 +1932,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),
 		imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),
 		searchCount:      countGrokNativeSearchCallsFromSSEBody(bodyText),
+		completed:        ok && openAIResponseJSONCompleted(body),
 	}, nil
 }
 

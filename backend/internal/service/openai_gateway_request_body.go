@@ -1652,11 +1652,23 @@ func normalizeOpenAIResponseFormatSchemasBody(body []byte) ([]byte, bool, error)
 }
 
 func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{ResponsesLite: responsesLite})
+	return normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(nil, body, account, responsesLite)
 }
 
+// normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig 是原生 WS
+// response.create 出站（ctx_pool 与 passthrough 两条路径）共用的收敛入口。
 func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(cfg *config.Config, body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite})
+	normalized, changed, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite})
+	if err != nil {
+		return normalized, changed, err
+	}
+	// WS 与 HTTP 走同一条 prompt cache 出站规则；放在这里而不是上面的兼容归一化
+	// 里，是因为后者对非 OpenAI 平台直接返回，而这些上游同样不认这组字段。
+	stripped, strippedChanged, err := stripOpenAIWSPromptCacheFields(normalized, account)
+	if err != nil {
+		return body, false, err
+	}
+	return stripped, changed || strippedChanged, nil
 }
 
 type openAIResponsesCompatibilityOptions struct {
