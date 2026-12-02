@@ -165,7 +165,8 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		if tokenType != "oauth" {
 			flavor = firstparty.FlavorAPIKey
 		}
-		if shaped := shapeFirstPartyBetas(finalBetaHeader, firstPartyStateFrom(c), flavor, body); shaped != "" {
+		oneHour := extendedCacheTTLBetaWanted(body, getHeaderRaw(clientHeaders, "anthropic-beta"))
+		if shaped := shapeFirstPartyBetas(finalBetaHeader, firstPartyStateFrom(c), flavor, oneHour); shaped != "" {
 			finalBetaHeader = shaped
 		}
 	}
@@ -671,6 +672,9 @@ func (s *GatewayService) computeFinalAnthropicBeta(
 				}
 				mimicBetas = dropBetaTokens(mimicBetas, drop...)
 			}
+			// extended-cache-ttl 跟最终出站 body 走（mimic 与 api-key 客户端同一判定），
+			// 避免 5m body 带着该头、或 1h body 缺该头造成头体不一致。
+			mimicBetas = reconcileExtendedCacheTTLBetaTokens(mimicBetas, extendedCacheTTLBetaWanted(body, clientBeta))
 			if !mimicClaudeCode {
 				// api-key 客户端路径：把客户端原有的 token 也并入，避免丢它显式要求的能力。
 				incomingBetas = append(incomingBetas, splitBetaTokens(clientBeta)...)
@@ -678,7 +682,11 @@ func (s *GatewayService) computeFinalAnthropicBeta(
 			return mergeAnthropicBetaDropping(mimicBetas, strings.Join(incomingBetas, ","), effectiveDropSet), true
 		}
 		// 真 Claude Code 客户端透传路径
-		return stripBetaTokensWithSet(s.getBetaHeader(modelID, clientBeta), effectiveDropSet), true
+		beta := s.getBetaHeader(modelID, clientBeta)
+		if firstparty.HasLongTTL(body) {
+			beta = appendBetaTokenIfMissing(beta, claude.BetaExtendedCacheTTL)
+		}
+		return stripBetaTokensWithSet(beta, effectiveDropSet), true
 	}
 
 	// API-key accounts
@@ -706,6 +714,37 @@ func oauthAccountWithAPIKeyClient(headers http.Header, clientBeta string) bool {
 		return false
 	}
 	return !containsBetaToken(clientBeta, claude.BetaOAuth)
+}
+
+// extendedCacheTTLBetaWanted 是 extended-cache-ttl 的唯一判定：最终出站 body 带
+// 1h 缓存断点，或客户端显式传了该 beta。调用点必须在最后一次缓存体改写之后，
+// 不能用更早阶段留下的计划值（compaction 会把 1h 降回 5m）。
+func extendedCacheTTLBetaWanted(body []byte, clientBeta string) bool {
+	return firstparty.HasLongTTL(body) || containsBetaToken(clientBeta, claude.BetaExtendedCacheTTL)
+}
+
+// reconcileExtendedCacheTTLBetaTokens 按判定在 beta 列表里补齐或移除
+// extended-cache-ttl，返回新切片（不改入参）。
+func reconcileExtendedCacheTTLBetaTokens(betas []string, wanted bool) []string {
+	out := dropBetaTokens(betas, claude.BetaExtendedCacheTTL)
+	if !wanted {
+		return out
+	}
+	if len(out) != len(betas) {
+		// 原列表已含该 token：保持它的 canonical 位置。
+		return append([]string{}, betas...)
+	}
+	return append(out, claude.BetaExtendedCacheTTL)
+}
+
+func appendBetaTokenIfMissing(header, token string) string {
+	if containsBetaToken(header, token) {
+		return header
+	}
+	if header == "" {
+		return token
+	}
+	return header + "," + token
 }
 
 // splitBetaTokens 切分 beta header 为 token 列表。
@@ -759,18 +798,19 @@ func (s *GatewayService) computeFinalCountTokensAnthropicBeta(
 			// 分支上**不**会跳过白名单透传（与 messages mimic 路径不同），所以
 			// incomingBeta = req.Header[anthropic-beta] = 客户端透传过来的 client beta。
 			// 重构后直接从 clientHeaders 拿同一个值，保持行为一致。
-			requiredBetas := append(append([]string{}, baseBetas...), claude.BetaTokenCounting)
+			requiredBetas := reconcileExtendedCacheTTLBetaTokens(baseBetas, extendedCacheTTLBetaWanted(body, clientBeta))
+			requiredBetas = append(requiredBetas, claude.BetaTokenCounting)
 			return mergeAnthropicBetaDropping(requiredBetas, clientBeta, effectiveDropSet), true
 		}
-		if clientBeta == "" {
-			return claude.CountTokensBetaHeader, true
+		// 客户端未传 beta 时补齐 CountTokensBetaHeader；body 带 1h 断点同样要补
+		// extended-cache-ttl，不能在这里提前返回。
+		beta := claude.CountTokensBetaHeader
+		if clientBeta != "" {
+			beta = s.getBetaHeader(modelID, clientBeta)
 		}
-		if oauthAccountWithAPIKeyClient(clientHeaders, clientBeta) {
-			// 与 messages 路径同因：api-key 认证的真 CLI 也要补齐订阅号的 beta 集合。
-			required := append(append([]string{}, baseBetas...), claude.BetaTokenCounting)
-			return mergeAnthropicBetaDropping(required, clientBeta, effectiveDropSet), true
+		if firstparty.HasLongTTL(body) {
+			beta = appendBetaTokenIfMissing(beta, claude.BetaExtendedCacheTTL)
 		}
-		beta := s.getBetaHeader(modelID, clientBeta)
 		if !strings.Contains(beta, claude.BetaTokenCounting) {
 			beta = beta + "," + claude.BetaTokenCounting
 		}

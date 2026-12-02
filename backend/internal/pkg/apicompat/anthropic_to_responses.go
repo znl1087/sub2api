@@ -326,9 +326,11 @@ func anthropicAssistantToResponses(raw json.RawMessage) ([]ResponsesInputItem, e
 		if sig == "" || strings.HasPrefix(sig, "gAAAA") {
 			continue
 		}
-		// CC Switch carries a JSON reasoning item in this versioned envelope,
-		// not provider ciphertext. Ignore the foreign state when resuming directly.
-		if strings.HasPrefix(sig, "ccswitch-openai-reasoning-v1:") {
+		// CC Switch and sub2api's own Anthropic thinking wrapper carry JSON
+		// envelopes rather than xAI/Codex ciphertext. Ignore foreign envelopes
+		// when replaying history into Responses API.
+		if strings.HasPrefix(sig, "ccswitch-openai-reasoning-v1:") ||
+			strings.HasPrefix(sig, anthropicThinkingEnvelopePrefix) {
 			continue
 		}
 		items = append(items, ResponsesInputItem{

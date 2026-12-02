@@ -183,6 +183,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 			return nil, fmt.Errorf("sanitize Grok unsupported fields: %w", err)
 		}
 	}
+	// 原生 Chat 直转（Grok / Kimi / GLM / DeepSeek / 自定义中转）不认 OpenAI 的
+	// prompt cache 字段，原样透传会被上游 400。
+	upstreamBody, err = filterOpenAIPromptCacheFieldsForUpstream(upstreamBody, account, openAIPromptCacheOutboundChatCompletions)
+	if err != nil {
+		return nil, fmt.Errorf("filter prompt cache fields: %w", err)
+	}
 	upstreamBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamBody)
 	upstreamBody = clampOllamaCloudUpstreamMaxTokens(account, upstreamBody)
 

@@ -90,6 +90,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 
 	chatReq, err := apicompat.ResponsesToChatCompletionsRequestWithOptions(&responsesReq, &apicompat.ResponsesToChatOptions{
 		ReasoningContentByID: s.reasoningContentByID,
+		// 显式断点只有官方 Chat Completions 认；其余 Chat 上游遇到未知的内容块
+		// 字段会 400，转换时直接丢弃。
+		PreservePromptCacheBreakpoints: shouldPreserveOpenAIPromptCacheRetention(account),
 	})
 	if err != nil {
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -108,9 +111,22 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
 	}
 
+	// 转换器不搬运 prompt cache 字段；这里显式带上，再由共用出站规则按账号与
+	// Chat 端点收敛（非官方上游整体剥离，官方上游去掉 Chat 不认的 TTL）。
+	chatReq.PromptCacheRetention = responsesReq.PromptCacheRetention
+	chatReq.PromptCacheOptions = responsesReq.PromptCacheOptions
+
 	chatBody, err := json.Marshal(chatReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal chat completions fallback request: %w", err)
+	}
+	chatBody, err = filterOpenAIPromptCacheFieldsForUpstream(chatBody, account, openAIPromptCacheOutboundChatCompletions)
+	if err != nil {
+		return nil, fmt.Errorf("filter prompt cache fields: %w", err)
+	}
+	chatBody, err = dropOrphanOpenAIChatExplicitCacheMode(chatBody)
+	if err != nil {
+		return nil, fmt.Errorf("drop orphan explicit cache mode: %w", err)
 	}
 	chatBody, err = s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, chatBody)
 	if err != nil {

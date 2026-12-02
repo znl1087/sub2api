@@ -168,6 +168,50 @@ func TestSanitizeBedrockCacheControl_NoCacheControl(t *testing.T) {
 	assert.JSONEq(t, input, string(result))
 }
 
+func TestSanitizeBedrockCacheControl_TopLevelAndTools(t *testing.T) {
+	input := `{
+		"cache_control": {"type":"ephemeral","scope":"global","ttl":"1h"},
+		"tools": [
+			{"name":"tool_a","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","scope":"global","ttl":"5m"}},
+			{"name":"tool_b","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","scope":"global","ttl":"10m"}}
+		],
+		"system": [{"type":"text","text":"sys","cache_control":{"type":"ephemeral","scope":"global","ttl":"1h"}}],
+		"messages": [{"role":"user","content":[{"type":"text","text":"hi"}]}]
+	}`
+
+	t.Run("Claude 4.5+ removes scope and unsupported ttl while preserving 5m and 1h", func(t *testing.T) {
+		result := sanitizeBedrockCacheControl([]byte(input), "us.anthropic.claude-opus-4-6-v1")
+
+		assert.False(t, gjson.GetBytes(result, "cache_control.scope").Exists())
+		assert.Equal(t, "ephemeral", gjson.GetBytes(result, "cache_control.type").String())
+		assert.Equal(t, "1h", gjson.GetBytes(result, "cache_control.ttl").String())
+
+		assert.False(t, gjson.GetBytes(result, "tools.0.cache_control.scope").Exists())
+		assert.Equal(t, "ephemeral", gjson.GetBytes(result, "tools.0.cache_control.type").String())
+		assert.Equal(t, "5m", gjson.GetBytes(result, "tools.0.cache_control.ttl").String())
+
+		assert.False(t, gjson.GetBytes(result, "tools.1.cache_control.scope").Exists())
+		assert.Equal(t, "ephemeral", gjson.GetBytes(result, "tools.1.cache_control.type").String())
+		assert.False(t, gjson.GetBytes(result, "tools.1.cache_control.ttl").Exists())
+	})
+
+	t.Run("Older Claude removes both scope and ttl from top-level and tools", func(t *testing.T) {
+		result := sanitizeBedrockCacheControl([]byte(input), "anthropic.claude-3-5-sonnet-20241022-v2:0")
+
+		assert.False(t, gjson.GetBytes(result, "cache_control.scope").Exists())
+		assert.False(t, gjson.GetBytes(result, "cache_control.ttl").Exists())
+		assert.Equal(t, "ephemeral", gjson.GetBytes(result, "cache_control.type").String())
+
+		assert.False(t, gjson.GetBytes(result, "tools.0.cache_control.scope").Exists())
+		assert.False(t, gjson.GetBytes(result, "tools.0.cache_control.ttl").Exists())
+		assert.Equal(t, "ephemeral", gjson.GetBytes(result, "tools.0.cache_control.type").String())
+
+		assert.False(t, gjson.GetBytes(result, "tools.1.cache_control.scope").Exists())
+		assert.False(t, gjson.GetBytes(result, "tools.1.cache_control.ttl").Exists())
+		assert.Equal(t, "ephemeral", gjson.GetBytes(result, "tools.1.cache_control.type").String())
+	})
+}
+
 func TestIsBedrockClaude45OrNewer(t *testing.T) {
 	tests := []struct {
 		modelID string
@@ -176,6 +220,9 @@ func TestIsBedrockClaude45OrNewer(t *testing.T) {
 		{"us.anthropic.claude-opus-4-6-v1", true},
 		{"us.anthropic.claude-opus-4-8-v1", true},
 		{"anthropic.claude-fable-5", true},
+		{"anthropic.claude-mythos-5", true},
+		{"us.anthropic.claude-mythos-5-2-v1:0", true},
+		{"anthropic.claude-mythos-preview", false},
 		{"us.anthropic.claude-sonnet-4-6", true},
 		{"us.anthropic.claude-sonnet-4-5-20250929-v1:0", true},
 		{"us.anthropic.claude-opus-4-5-20251101-v1:0", true},

@@ -249,6 +249,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		body = sanitizedBody
 	}
 
+	// 透传同样要遵守 prompt cache 出站规则：自定义 base_url 的 APIKey 上游不认
+	// 这两个字段，原样透传会 400。
+	body, err = filterOpenAIPromptCacheFieldsForUpstream(body, account, openAIPromptCacheOutboundResponses)
+	if err != nil {
+		return nil, fmt.Errorf("filter passthrough prompt cache fields: %w", err)
+	}
+
 	// Apply OpenAI fast policy to the passthrough body (filter/block by service_tier).
 	// 统一使用 upstream 视角的 model：透传路径下 body 已经过 compact 映射 +
 	// OAuth normalize，body 中的 model 字段即上游真正会看到的 slug。

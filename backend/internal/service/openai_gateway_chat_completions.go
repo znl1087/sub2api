@@ -247,9 +247,17 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		// we must filter these fields explicitly here — otherwise the upstream
 		// rejects the request with "Unsupported parameter: ...".
 		for _, field := range cursorResponsesUnsupportedFields {
+			if field == "prompt_cache_retention" {
+				// 交给下面的共用 prompt cache 出站规则按账号决定。
+				continue
+			}
 			if stripped, derr := sjson.DeleteBytes(responsesBody, field); derr == nil {
 				responsesBody = stripped
 			}
+		}
+		responsesBody, err = filterOpenAIPromptCacheFieldsForUpstream(responsesBody, account, openAIPromptCacheOutboundResponses)
+		if err != nil {
+			return nil, fmt.Errorf("filter prompt cache fields in responses-shape body: %w", err)
 		}
 		var normalizedServiceTier string
 		responsesBody, normalizedServiceTier, err = normalizeResponsesBodyServiceTier(responsesBody)
@@ -278,6 +286,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		responsesBody, err = json.Marshal(responsesReq)
 		if err != nil {
 			return nil, fmt.Errorf("marshal responses request: %w", err)
+		}
+		responsesBody, err = filterOpenAIPromptCacheFieldsForUpstream(responsesBody, account, openAIPromptCacheOutboundResponses)
+		if err != nil {
+			return nil, fmt.Errorf("filter prompt cache fields: %w", err)
 		}
 		// responsesReq lives until billing after the stream; only its scalar
 		// fields are read from here on, so drop the body-sized input.

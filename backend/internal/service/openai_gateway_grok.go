@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -93,6 +94,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	if err != nil {
 		return nil, fmt.Errorf("apply grok Free function-tool cache route: %w", err)
 	}
+	grokLineageKey := s.grokInvalidEncryptedContentLineageKey(c, account, cacheIdentity, "", cacheIdentityBody)
+	if strippedBody, strippedCount := s.stripGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, patchedBody); strippedCount > 0 {
+		patchedBody = strippedBody
+	}
 
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
@@ -109,6 +114,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 
 	upstreamStart := time.Now()
 	var resp *http.Response
+	var grokStrippedEncryptedDigests []string
 	for attempt := 0; ; attempt++ {
 		upstreamReq, buildErr := buildGrokResponsesRequest(upstreamCtx, c, account, patchedBody, token, cacheIdentity, s.cfg, s.settingService)
 		if buildErr != nil {
@@ -153,6 +159,11 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			break
 		}
 
+		// 宽泛的重放解码错误（只提到 history / summary 等）只值得单次重试；
+		// 只有上游明确拒绝密文本身时，才可能把它记为失效。
+		if invalidEncryptedContent {
+			grokStrippedEncryptedDigests = grokLineageCandidateDigests(patchedBody, retryBody)
+		}
 		patchedBody = retryBody
 		slog.Info("grok_replay_decode_retry", "account_id", account.ID, "cache_identity_present", cacheIdentity != "")
 	}
@@ -203,6 +214,9 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	searchCount := 0
 	imageCount := 0
 	var imageOutputSizes []string
+	// 流式失败（含 HTTP 200 上的流内 response.failed）在下面以 error 返回；
+	// 非流式要另看解析出的顶层 status，HTTP 200 + usage 不代表成功。
+	responseCompleted := true
 	if reqStream {
 		maxLineSize := defaultMaxLineSize
 		if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
@@ -228,10 +242,16 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			return nil, err
 		}
 		usage = nonStreamResult.usage
+		responseCompleted = nonStreamResult.completed
 		responseID = strings.TrimSpace(nonStreamResult.responseID)
 		searchCount = nonStreamResult.searchCount
 		imageCount = nonStreamResult.imageCount
 		imageOutputSizes = nonStreamResult.imageOutputSizes
+	}
+
+	// 仅在响应解析确认成功完成后才落 lineage，失败响应不能留下毒化记录。
+	if responseCompleted && len(grokStrippedEncryptedDigests) > 0 {
+		s.markGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, grokStrippedEncryptedDigests)
 	}
 
 	if usage == nil {
@@ -507,6 +527,208 @@ func trimGrokInvalidEncryptedContentRetryBody(body []byte) ([]byte, bool, error)
 	return retryBody, true, nil
 }
 
+// grokInvalidEncryptedContentLineageKey scopes poisoned encrypted_content
+// memory per downstream API key + Grok account + session/cache identity so an
+// un-decodable blob rejected on one account is proactively stripped on
+// subsequent turns without affecting other tenants or accounts.
+// 无有效下游 apiKeyID 时 fail-closed（返回空串，不读不写）；/responses/compact
+// 是合成的摘要回合，不参与 lineage，避免污染或复用普通对话会话的记录。
+func (s *OpenAIGatewayService) grokInvalidEncryptedContentLineageKey(
+	c *gin.Context,
+	account *Account,
+	grokCacheIdentity string,
+	promptCacheKey string,
+	body []byte,
+) string {
+	if account == nil || account.ID <= 0 {
+		return ""
+	}
+	apiKeyID := getAPIKeyIDFromContext(c)
+	if apiKeyID <= 0 || isOpenAIResponsesCompactPath(c) {
+		return ""
+	}
+	sessionKey := strings.TrimSpace(grokCacheIdentity)
+	if sessionKey == "" {
+		sessionKey = strings.TrimSpace(promptCacheKey)
+	}
+	if sessionKey == "" && s != nil {
+		sessionKey = strings.TrimSpace(s.GenerateSessionHash(c, body))
+	}
+	if sessionKey == "" {
+		return ""
+	}
+	return fmt.Sprintf("grok:k%d:a%d:%s", apiKeyID, account.ID, sessionKey)
+}
+
+// grokAttributableInvalidEncryptedContentDigests 返回可被明确归因为失效的密文
+// 摘要：仅当重试会删除的每一个 encrypted_content 都是同一个非空字符串时成立。
+// 混合历史（多个不同密文）里无法判断上游拒绝的是哪一个，全部标记会在下一轮
+// 误删合法密文并破坏前缀缓存。空串、空白串、null 与非字符串值同样会被重试一并
+// 删除，而上游拒绝的可能正是它们，所以只要出现也算归因不唯一。此时返回 nil
+// （本轮仍剥离重试，但不落 lineage）。
+func grokAttributableInvalidEncryptedContentDigests(body []byte) []string {
+	only := ""
+	attributable := true
+	inspect := func(item gjson.Result) bool {
+		if !openAIEncryptedLineageItemType(item.Get("type").String()) {
+			return true
+		}
+		encrypted := item.Get("encrypted_content")
+		if !encrypted.Exists() {
+			return true
+		}
+		if encrypted.Type != gjson.String || strings.TrimSpace(encrypted.String()) == "" {
+			attributable = false
+			return false
+		}
+		digest := openAIEncryptedContentDigest(encrypted.String())
+		if only != "" && digest != only {
+			attributable = false
+			return false
+		}
+		only = digest
+		return true
+	}
+	input := gjson.GetBytes(body, "input")
+	switch {
+	case input.IsArray():
+		input.ForEach(func(_, item gjson.Result) bool { return inspect(item) })
+	case input.IsObject():
+		inspect(input)
+	}
+	if !attributable || only == "" {
+		return nil
+	}
+	return []string{only}
+}
+
+// grokLineageCandidateDigests 返回本次重试可以提交 lineage 的摘要：请求只带一个
+// 不同的密文，并且重试体相对原请求只少了密文本身。调用方还须确认上游给出的是
+// 明确的密文拒绝，且重试后的响应成功完成。
+func grokLineageCandidateDigests(body, retryBody []byte) []string {
+	digests := grokAttributableInvalidEncryptedContentDigests(body)
+	if len(digests) == 0 || !grokRetryOnlyStrippedEncryptedContent(body, retryBody) {
+		return nil
+	}
+	return digests
+}
+
+// grokRetryOnlyStrippedEncryptedContent 判断重试体相对原请求是否只少了密文。
+// 重试清洗还会顺带删除 content:null、previous_response_id 等，任何这类额外差异
+// 都可能才是请求恢复的原因，此时不能把失败归因到密文。
+func grokRetryOnlyStrippedEncryptedContent(body, retryBody []byte) bool {
+	var original, retried map[string]any
+	if decodeOpenAIJSONUseNumber(body, &original) != nil || decodeOpenAIJSONUseNumber(retryBody, &retried) != nil {
+		return false
+	}
+	return stripOnlyGrokEncryptedContent(original) && reflect.DeepEqual(original, retried)
+}
+
+// stripOnlyGrokEncryptedContent 只删密文本身：reasoning 去掉 encrypted_content
+// （只剩 type 的空骨架整项删除），compaction / compaction_summary 整项删除。
+// 与 trimOpenAIEncryptedReasoningItems 的差别是不做其他清理。返回是否有改动。
+func stripOnlyGrokEncryptedContent(reqBody map[string]any) bool {
+	stripItem := func(raw any) (keep bool, changed bool) {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			return true, false
+		}
+		if _, has := item["encrypted_content"]; !has {
+			return true, false
+		}
+		itemType, _ := item["type"].(string)
+		switch strings.TrimSpace(itemType) {
+		case "compaction", "compaction_summary":
+			return false, true
+		case "reasoning":
+			delete(item, "encrypted_content")
+			return len(item) > 1, true
+		default:
+			return true, false
+		}
+	}
+	switch input := reqBody["input"].(type) {
+	case []any:
+		filtered := make([]any, 0, len(input))
+		changed := false
+		for _, raw := range input {
+			keep, itemChanged := stripItem(raw)
+			changed = changed || itemChanged
+			if keep {
+				filtered = append(filtered, raw)
+			}
+		}
+		if !changed {
+			return false
+		}
+		if len(filtered) == 0 {
+			delete(reqBody, "input")
+			return true
+		}
+		reqBody["input"] = filtered
+		return true
+	case map[string]any:
+		keep, changed := stripItem(input)
+		if changed && !keep {
+			delete(reqBody, "input")
+		}
+		return changed
+	default:
+		return false
+	}
+}
+
+func (s *OpenAIGatewayService) stripGrokInvalidEncryptedContentLineage(
+	c *gin.Context,
+	account *Account,
+	lineageKey string,
+	body []byte,
+) ([]byte, int) {
+	if s == nil || account == nil || strings.TrimSpace(lineageKey) == "" || len(body) == 0 {
+		return body, 0
+	}
+	invalidDigests := s.sessionInvalidEncryptedContentDigests(getOpenAIGroupIDFromContext(c), lineageKey)
+	if len(invalidDigests) == 0 {
+		return body, 0
+	}
+	strippedBody, strippedCount, stripErr := stripOpenAIInvalidEncryptedContentRaw(body, invalidDigests)
+	if stripErr != nil {
+		slog.Info("grok_invalid_encrypted_lineage_strip_skip",
+			"account_id", account.ID,
+			"reason", "strip_error",
+			"error", stripErr.Error(),
+		)
+		return body, 0
+	}
+	if strippedCount > 0 {
+		slog.Info("grok_invalid_encrypted_lineage_strip",
+			"account_id", account.ID,
+			"stripped_items", strippedCount,
+		)
+	}
+	return strippedBody, strippedCount
+}
+
+func (s *OpenAIGatewayService) markGrokInvalidEncryptedContentLineage(
+	c *gin.Context,
+	account *Account,
+	lineageKey string,
+	digests []string,
+) {
+	if s == nil || account == nil || strings.TrimSpace(lineageKey) == "" || len(digests) == 0 {
+		return
+	}
+	s.markOpenAIWSInvalidEncryptedContentLineage(
+		getOpenAIGroupIDFromContext(c),
+		lineageKey,
+		digests,
+	)
+	slog.Info("grok_invalid_encrypted_lineage_recorded",
+		"account_id", account.ID,
+		"digests", len(digests),
+	)
+}
+
 func patchGrokResponsesBody(body []byte, upstreamModel string) ([]byte, error) {
 	return patchGrokResponsesBodyBase(body, upstreamModel)
 }
@@ -548,7 +770,7 @@ func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	for _, unsupportedField := range []string{"prompt_cache_retention", "safety_identifier", "metadata"} {
+	for _, unsupportedField := range []string{"prompt_cache_retention", "prompt_cache_options", "safety_identifier", "metadata"} {
 		if gjson.GetBytes(out, unsupportedField).Exists() {
 			out, err = sjson.DeleteBytes(out, unsupportedField)
 			if err != nil {

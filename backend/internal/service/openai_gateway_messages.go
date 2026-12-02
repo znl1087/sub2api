@@ -283,7 +283,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			promptCacheKey = codexResult.PromptCacheKey
 		}
 		applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), apiKeyID, codexClientSessionID(c))
-		delete(reqBody, "prompt_cache_key")
+		if trimmedKey := strings.TrimSpace(promptCacheKey); trimmedKey != "" {
+			reqBody["prompt_cache_key"] = generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), trimmedKey))
+		} else {
+			delete(reqBody, "prompt_cache_key")
+		}
 		if shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
 			compatTurnState = s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
 		}
@@ -354,6 +358,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesBody = updatedBody
 	responsesReq.ServiceTier = normalizedOpenAIServiceTierValue(gjson.GetBytes(responsesBody, "service_tier").String())
 	grokCacheIdentity := ""
+	grokLineageKey := ""
 	if account.Platform == PlatformGrok {
 		grokIntentBody := responsesBody
 		grokCacheIdentity = resolveGrokCacheIdentity(c, grokIntentBody, promptCacheKey, upstreamModel)
@@ -368,6 +373,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		responsesBody, patchErr = applyGrokFreeMessagesFunctionToolCacheRoute(responsesBody, grokIntentBody, account, grokCacheIdentity)
 		if patchErr != nil {
 			return nil, fmt.Errorf("apply grok Free function-tool cache route: %w", patchErr)
+		}
+		grokLineageKey = s.grokInvalidEncryptedContentLineageKey(c, account, grokCacheIdentity, promptCacheKey, grokIntentBody)
+		if strippedBody, strippedCount := s.stripGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, responsesBody); strippedCount > 0 {
+			responsesBody = strippedBody
 		}
 	}
 
@@ -435,6 +444,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// account/cache identity. Match forwardGrokResponses: one strip+retry before
 	// treating the 400 as a hard failure / failover trigger.
 	var resp *http.Response
+	var grokStrippedEncryptedDigests []string
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			if account.Platform != PlatformGrok {
@@ -461,8 +471,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// Prefer explicit decrypt errors; also strip once on any 400 when the
 		// outbound body still carries reasoning.encrypted_content (account
 		// switch often returns opaque "Upstream error: 400").
-		shouldStrip := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) ||
-			requestHasGrokEncryptedReasoning(responsesBody)
+		invalidEncryptedContent := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody)
+		shouldStrip := invalidEncryptedContent || requestHasGrokEncryptedReasoning(responsesBody)
 		if !shouldStrip {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
@@ -474,6 +484,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if !changed {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
+		}
+		// 泛 400 与宽泛的重放解码错误只做本轮剥离重试；只有上游明确拒绝密文
+		// 本身时，才可能把它记为失效。
+		if invalidEncryptedContent {
+			grokStrippedEncryptedDigests = grokLineageCandidateDigests(responsesBody, retryBody)
 		}
 		responsesBody = retryBody
 		logger.L().Info("openai messages: retrying after stripping invalid Grok encrypted_content",
@@ -558,6 +573,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	// Propagate ServiceTier and ReasoningEffort to result for billing
 	if handleErr == nil && result != nil {
+		// 仅在响应解析确认成功后才落 lineage：HTTP 200 上的流内 response.failed
+		// 走 handleErr，不能留下毒化记录。
+		if account.Platform == PlatformGrok && len(grokStrippedEncryptedDigests) > 0 {
+			s.markGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, grokStrippedEncryptedDigests)
+		}
 		if compatContinuationEnabled && promptCacheKey != "" && result.ResponseID != "" {
 			s.bindOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey, result.ResponseID)
 		}
@@ -780,22 +800,39 @@ func openAICompatTerminalResponse(event *apicompat.ResponsesStreamEvent, payload
 	if event == nil {
 		return nil
 	}
-	if event.Response != nil {
-		return event.Response
-	}
+	failedTerminal := false
 	switch strings.TrimSpace(event.Type) {
 	case "response.failed", "error":
-		message := extractOpenAISSEErrorMessage(payload)
-		if message == "" {
-			message = "Upstream response failed"
+		failedTerminal = true
+	}
+	if event.Response != nil {
+		if !failedTerminal || strings.TrimSpace(event.Response.Status) == "failed" {
+			return event.Response
 		}
-		return &apicompat.ResponsesResponse{
-			Status: "failed",
-			Error:  &apicompat.ResponsesError{Code: event.Code, Message: message},
+		// 终端事件类型才是权威：嵌套 response 缺 status（或写成别的值）也不能
+		// 被后续按成功处理。
+		failed := *event.Response
+		failed.Status = "failed"
+		if failed.Error == nil {
+			failed.Error = openAICompatTerminalError(event, payload)
 		}
-	default:
+		return &failed
+	}
+	if !failedTerminal {
 		return nil
 	}
+	return &apicompat.ResponsesResponse{
+		Status: "failed",
+		Error:  openAICompatTerminalError(event, payload),
+	}
+}
+
+func openAICompatTerminalError(event *apicompat.ResponsesStreamEvent, payload []byte) *apicompat.ResponsesError {
+	message := extractOpenAISSEErrorMessage(payload)
+	if message == "" {
+		message = "Upstream response failed"
+	}
+	return &apicompat.ResponsesError{Code: event.Code, Message: message}
 }
 
 func openAICompatBufferedPriorModel(event *apicompat.ResponsesStreamEvent) (string, bool) {

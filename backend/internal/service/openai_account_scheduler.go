@@ -580,7 +580,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	}
 	if acquireErr == nil && result != nil && result.Acquired {
 		if !req.PreserveStickyBinding {
-			_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, s.service.openAIWSSessionStickyTTL())
+			_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, s.service.openAIWSSessionStickyTTLForContext(ctx))
 		}
 		return attachSelectionProfitGate(ctx, &AccountSelectionResult{
 			Account:     account,
@@ -2610,6 +2610,14 @@ func (s *OpenAIGatewayService) openAIWSSessionStickyTTL() time.Duration {
 		return time.Duration(s.cfg.Gateway.OpenAIWS.StickySessionTTLSeconds) * time.Second
 	}
 	return openaiStickySessionTTL
+}
+
+func (s *OpenAIGatewayService) openAIWSSessionStickyTTLForContext(ctx context.Context) time.Duration {
+	ttl := s.openAIWSSessionStickyTTL()
+	if retentionTTL := openAIStickyRetentionTTLFromContext(ctx); retentionTTL > ttl {
+		ttl = retentionTTL
+	}
+	return ttl
 }
 
 func (s *OpenAIGatewayService) openAIWSLBTopK() int {
