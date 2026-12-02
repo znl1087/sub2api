@@ -206,6 +206,7 @@ func TestAnthropicToResponses_ForeignReasoningEnvelopePreservesToolHistory(t *te
 		{"valid envelope", envelope},
 		{"surrounding whitespace", " \n" + envelope + "\t"},
 		{"malformed envelope", "ccswitch-openai-reasoning-v1:not-base64!"},
+		{"anthropic thinking wrapper envelope", anthropicThinkingEnvelopePrefix + base64.RawStdEncoding.EncodeToString([]byte(`{"type":"thinking","thinking":"x","signature":"orig"}`))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			blocks, err := json.Marshal([]AnthropicContentBlock{

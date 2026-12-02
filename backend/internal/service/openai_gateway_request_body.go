@@ -82,6 +82,18 @@ func shouldPreserveOpenAIResponsesNoneReasoningEffort(account *Account) bool {
 	return baseURL == "" || isOfficialOpenAIModelsBaseURL(baseURL)
 }
 
+// shouldPreserveOpenAIPromptCacheRetention reports whether the account targets
+// the official OpenAI Platform API where prompt_cache_retention and
+// prompt_cache_options are supported. Codex OAuth, Grok, alpha-search,
+// non-OpenAI platforms, and custom third-party proxies strip these fields.
+func shouldPreserveOpenAIPromptCacheRetention(account *Account) bool {
+	if account == nil || !account.IsOpenAIApiKey() {
+		return false
+	}
+	baseURL := strings.TrimSpace(account.GetCredential("base_url"))
+	return baseURL == "" || isOfficialOpenAIModelsBaseURL(baseURL)
+}
+
 // Codex 0.149.0 needs a single advertised effort to directly select a visible
 // non-reasoning model. Treat that catalog-only "none" value as omission for
 // compatible upstreams, while preserving official OpenAI request semantics.

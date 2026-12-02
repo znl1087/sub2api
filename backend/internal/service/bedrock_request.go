@@ -405,15 +405,33 @@ func isBedrockClaude45OrNewer(modelID string) bool {
 	return major > 4 || (major == 4 && minor >= 5)
 }
 
-// sanitizeBedrockCacheControl 清理 system 和 messages 中 cache_control 里
+// sanitizeBedrockCacheControl 清理顶层、tools、system 和 messages 中 cache_control 里
 // Bedrock 不支持的字段：
 //   - scope：Bedrock 不支持（如 "global" 跨请求缓存）
 //   - ttl：仅 Claude 4.5+ 支持 "5m" 和 "1h"，旧模型需要移除
 func sanitizeBedrockCacheControl(body []byte, modelID string) []byte {
 	isClaude45 := isBedrockClaude45OrNewer(modelID)
 
-	// 两段扫描都读零拷贝视图：sjson 每次删除都写入新 buffer，视图所指的旧 body
+	// 各段扫描都读零拷贝视图：sjson 每次删除都写入新 buffer，视图所指的旧 body
 	// 不会被修改；删除只发生在 cache_control 内部，数组下标保持不变。
+
+	// 清理顶层 cache_control
+	if topCC := parseRawJSONView(body).Get("cache_control"); topCC.IsObject() {
+		body = deleteCacheControlUnsupportedFields(body, "cache_control", topCC, isClaude45)
+	}
+
+	// 清理 tools 数组中的 cache_control
+	toolsArr := parseRawJSONView(body).Get("tools")
+	if toolsArr.IsArray() {
+		i := -1
+		toolsArr.ForEach(func(_, item gjson.Result) bool {
+			i++
+			if cc := item.Get("cache_control"); item.IsObject() && cc.IsObject() {
+				body = deleteCacheControlUnsupportedFields(body, fmt.Sprintf("tools.%d.cache_control", i), cc, isClaude45)
+			}
+			return true
+		})
+	}
 
 	// 清理 system 数组中的 cache_control
 	systemArr := parseRawJSONView(body).Get("system")

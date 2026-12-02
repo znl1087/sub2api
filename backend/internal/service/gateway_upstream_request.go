@@ -672,13 +672,29 @@ func (s *GatewayService) computeFinalAnthropicBeta(
 				mimicBetas = dropBetaTokens(mimicBetas, drop...)
 			}
 			if !mimicClaudeCode {
+				// 仅当客户端显式请求或最终出站 body 含 1h 缓存断点时才携带 extended-cache-ttl，
+				// 避免 5m body 带着 extended-cache-ttl 头造成头体不一致。
+				hasLongTTL := firstparty.HasLongTTL(body)
+				if !hasLongTTL && !containsBetaToken(clientBeta, claude.BetaExtendedCacheTTL) {
+					mimicBetas = dropBetaTokens(mimicBetas, claude.BetaExtendedCacheTTL)
+				} else if hasLongTTL && !containsBetaToken(strings.Join(mimicBetas, ","), claude.BetaExtendedCacheTTL) {
+					mimicBetas = append(append([]string{}, mimicBetas...), claude.BetaExtendedCacheTTL)
+				}
 				// api-key 客户端路径：把客户端原有的 token 也并入，避免丢它显式要求的能力。
 				incomingBetas = append(incomingBetas, splitBetaTokens(clientBeta)...)
 			}
 			return mergeAnthropicBetaDropping(mimicBetas, strings.Join(incomingBetas, ","), effectiveDropSet), true
 		}
 		// 真 Claude Code 客户端透传路径
-		return stripBetaTokensWithSet(s.getBetaHeader(modelID, clientBeta), effectiveDropSet), true
+		beta := s.getBetaHeader(modelID, clientBeta)
+		if firstparty.HasLongTTL(body) && !containsBetaToken(beta, claude.BetaExtendedCacheTTL) {
+			if beta == "" {
+				beta = claude.BetaExtendedCacheTTL
+			} else {
+				beta = beta + "," + claude.BetaExtendedCacheTTL
+			}
+		}
+		return stripBetaTokensWithSet(beta, effectiveDropSet), true
 	}
 
 	// API-key accounts
@@ -759,18 +775,29 @@ func (s *GatewayService) computeFinalCountTokensAnthropicBeta(
 			// 分支上**不**会跳过白名单透传（与 messages mimic 路径不同），所以
 			// incomingBeta = req.Header[anthropic-beta] = 客户端透传过来的 client beta。
 			// 重构后直接从 clientHeaders 拿同一个值，保持行为一致。
-			requiredBetas := append(append([]string{}, baseBetas...), claude.BetaTokenCounting)
+			requiredBetas := append([]string{}, baseBetas...)
+			if !mimicClaudeCode {
+				hasLongTTL := firstparty.HasLongTTL(body)
+				if !hasLongTTL && !containsBetaToken(clientBeta, claude.BetaExtendedCacheTTL) {
+					requiredBetas = dropBetaTokens(requiredBetas, claude.BetaExtendedCacheTTL)
+				} else if hasLongTTL && !containsBetaToken(strings.Join(requiredBetas, ","), claude.BetaExtendedCacheTTL) {
+					requiredBetas = append(requiredBetas, claude.BetaExtendedCacheTTL)
+				}
+			}
+			requiredBetas = append(requiredBetas, claude.BetaTokenCounting)
 			return mergeAnthropicBetaDropping(requiredBetas, clientBeta, effectiveDropSet), true
 		}
 		if clientBeta == "" {
 			return claude.CountTokensBetaHeader, true
 		}
-		if oauthAccountWithAPIKeyClient(clientHeaders, clientBeta) {
-			// 与 messages 路径同因：api-key 认证的真 CLI 也要补齐订阅号的 beta 集合。
-			required := append(append([]string{}, baseBetas...), claude.BetaTokenCounting)
-			return mergeAnthropicBetaDropping(required, clientBeta, effectiveDropSet), true
-		}
 		beta := s.getBetaHeader(modelID, clientBeta)
+		if firstparty.HasLongTTL(body) && !containsBetaToken(beta, claude.BetaExtendedCacheTTL) {
+			if beta == "" {
+				beta = claude.BetaExtendedCacheTTL
+			} else {
+				beta = beta + "," + claude.BetaExtendedCacheTTL
+			}
+		}
 		if !strings.Contains(beta, claude.BetaTokenCounting) {
 			beta = beta + "," + claude.BetaTokenCounting
 		}

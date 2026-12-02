@@ -1291,10 +1291,10 @@ export default {
           hint: '启用后将在 15 分钟内固定 metadata.user_id 中的 session ID，使上游认为请求来自同一会话'
         },
         cacheTTLOverride: {
-          label: '缓存 TTL 强制替换',
-          hint: '将所有缓存创建 token 强制按指定的 TTL 类型（5分钟或1小时）计费',
+          label: '缓存 TTL 强制替换（仅计费）',
+          hint: '仅覆盖响应 usage 与计费 TTL，不修改发往上游的请求体缓存时长；如需真实启用 1h 上游缓存，请前往全局设置开启「Anthropic 缓存 TTL 注入」',
           target: '目标 TTL',
-          targetHint: '选择计费使用的 TTL 类型'
+          targetHint: '选择计费使用的 TTL 类型（不影响上游请求体）'
         },
         customBaseUrl: {
           label: '自定义转发地址',

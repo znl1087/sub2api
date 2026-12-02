@@ -165,6 +165,9 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 	if c == nil {
 		return ""
 	}
+	if retentionTTL := resolveOpenAIStickyRetentionTTLFromBody(body); retentionTTL > 0 {
+		attachOpenAIStickyRetentionTTLToGin(c, retentionTTL)
+	}
 
 	sessionID := explicitOpenAIRequestSessionID(c, body)
 	if sessionID == "" && len(body) > 0 {
@@ -231,16 +234,109 @@ func resolveOpenAIUpstreamOriginator(c *gin.Context, isOfficialClient bool) stri
 	return "opencode"
 }
 
-// BindStickySession sets session -> account binding with standard TTL.
+const openaiStickySessionMaxRetentionTTL = 24 * time.Hour
+
+type openAIStickyRetentionTTLContextKey struct{}
+
+var openAIStickyRetentionTTLKey = openAIStickyRetentionTTLContextKey{}
+
+func withOpenAIStickyRetentionTTL(ctx context.Context, ttl time.Duration) context.Context {
+	if ctx == nil || ttl <= 0 {
+		return ctx
+	}
+	if ttl > openaiStickySessionMaxRetentionTTL {
+		ttl = openaiStickySessionMaxRetentionTTL
+	}
+	return context.WithValue(ctx, openAIStickyRetentionTTLKey, ttl)
+}
+
+func openAIStickyRetentionTTLFromContext(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	ttl, _ := ctx.Value(openAIStickyRetentionTTLKey).(time.Duration)
+	if ttl <= 0 {
+		return 0
+	}
+	if ttl > openaiStickySessionMaxRetentionTTL {
+		return openaiStickySessionMaxRetentionTTL
+	}
+	return ttl
+}
+
+func attachOpenAIStickyRetentionTTLToGin(c *gin.Context, ttl time.Duration) {
+	if c == nil || c.Request == nil || ttl <= 0 {
+		return
+	}
+	c.Request = c.Request.WithContext(withOpenAIStickyRetentionTTL(c.Request.Context(), ttl))
+}
+
+func parseOpenAIPromptCacheRetentionDuration(raw string) time.Duration {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", "in_memory", "default", "none":
+		return 0
+	case "24h":
+		return 24 * time.Hour
+	case "12h":
+		return 12 * time.Hour
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	if d > openaiStickySessionMaxRetentionTTL {
+		return openaiStickySessionMaxRetentionTTL
+	}
+	return d
+}
+
+// resolveOpenAIStickyRetentionTTLFromBody parses explicit long prompt-cache
+// retention policies (e.g. prompt_cache_retention: "24h" or
+// prompt_cache_options.ttl: "12h") so sticky routing does not expire and
+// switch accounts while the upstream cache is still warm.
+func resolveOpenAIStickyRetentionTTLFromBody(body []byte) time.Duration {
+	if len(body) == 0 {
+		return 0
+	}
+	var best time.Duration
+	consider := func(raw string) {
+		if d := parseOpenAIPromptCacheRetentionDuration(raw); d > best {
+			best = d
+		}
+	}
+	if v := gjson.GetBytes(body, "prompt_cache_retention"); v.Type == gjson.String {
+		consider(v.String())
+	}
+	if opts := gjson.GetBytes(body, "prompt_cache_options"); opts.IsObject() {
+		if v := opts.Get("ttl"); v.Type == gjson.String {
+			consider(v.String())
+		}
+		if v := opts.Get("retention"); v.Type == gjson.String {
+			consider(v.String())
+		}
+	}
+	if best > openaiStickySessionMaxRetentionTTL {
+		return openaiStickySessionMaxRetentionTTL
+	}
+	return best
+}
+
+func (s *OpenAIGatewayService) openAIStickySessionTTLForContext(ctx context.Context) time.Duration {
+	ttl := openaiStickySessionTTL
+	if retentionTTL := openAIStickyRetentionTTLFromContext(ctx); retentionTTL > ttl {
+		ttl = retentionTTL
+	}
+	return ttl
+}
+
+// BindStickySession sets session -> account binding with standard TTL (extended
+// when the request declares a longer prompt cache retention policy).
 func (s *OpenAIGatewayService) BindStickySession(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
 	if sessionHash == "" || accountID <= 0 {
 		return nil
 	}
-	ttl := openaiStickySessionTTL
-	if s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.StickySessionTTLSeconds > 0 {
-		ttl = time.Duration(s.cfg.Gateway.OpenAIWS.StickySessionTTLSeconds) * time.Second
-	}
-	return s.setStickySessionAccountID(ctx, groupID, sessionHash, accountID, ttl)
+	return s.setStickySessionAccountID(ctx, groupID, sessionHash, accountID, s.openAIWSSessionStickyTTLForContext(ctx))
 }
 
 // SelectAccount selects an OpenAI account with sticky session support
@@ -944,7 +1040,7 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx 
 	// 终检否决的账号不得成为新的粘性目标；无门保持既有 eager 绑定与 TTL）
 	// Set sticky session binding (deferred until terminal admission under a profit gate)
 	if sessionHash != "" && !gatewayProfitControlGateActive(ctx) {
-		_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, selected.ID, openaiStickySessionTTL)
+		_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, selected.ID, s.openAIStickySessionTTLForContext(ctx))
 	}
 
 	return hydrated, false, nil
@@ -1013,7 +1109,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 
 	// 刷新会话 TTL 并返回账号
 	// Refresh session TTL and return account
-	_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
+	_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, s.openAIStickySessionTTLForContext(ctx))
 	return account
 }
 
@@ -1239,7 +1335,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 							if selectErr != nil {
 								return nil, selectErr
 							}
-							_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
+							_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, s.openAIStickySessionTTLForContext(ctx))
 							return markStickySessionHit(selection, true), nil
 						}
 
@@ -1406,7 +1502,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 					return nil, true, selectErr
 				}
 				if sessionHash != "" && !stickySpillover && !gatewayProfitControlGateActive(ctx) {
-					_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, fresh.ID, openaiStickySessionTTL)
+					_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, fresh.ID, s.openAIStickySessionTTLForContext(ctx))
 				}
 				return selection, true, nil
 			}
@@ -1445,7 +1541,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 					return nil, selectErr
 				}
 				if sessionHash != "" && !stickySpillover && !gatewayProfitControlGateActive(ctx) {
-					_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, fresh.ID, openaiStickySessionTTL)
+					_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, fresh.ID, s.openAIStickySessionTTLForContext(ctx))
 				}
 				return selection, nil
 			}

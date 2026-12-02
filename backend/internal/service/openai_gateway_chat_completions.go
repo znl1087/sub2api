@@ -246,8 +246,17 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		// it from ChatCompletionsRequest and drops unknown fields naturally),
 		// we must filter these fields explicitly here — otherwise the upstream
 		// rejects the request with "Unsupported parameter: ...".
+		preservePromptCacheRetention := shouldPreserveOpenAIPromptCacheRetention(account)
 		for _, field := range cursorResponsesUnsupportedFields {
+			if preservePromptCacheRetention && field == "prompt_cache_retention" {
+				continue
+			}
 			if stripped, derr := sjson.DeleteBytes(responsesBody, field); derr == nil {
+				responsesBody = stripped
+			}
+		}
+		if !preservePromptCacheRetention && gjson.GetBytes(responsesBody, "prompt_cache_options").Exists() {
+			if stripped, derr := sjson.DeleteBytes(responsesBody, "prompt_cache_options"); derr == nil {
 				responsesBody = stripped
 			}
 		}
@@ -274,6 +283,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 		}
 		responsesReq.Model = upstreamModel
+		if !shouldPreserveOpenAIPromptCacheRetention(account) {
+			responsesReq.PromptCacheRetention = ""
+			responsesReq.PromptCacheOptions = nil
+		}
 		normalizeResponsesRequestServiceTier(responsesReq)
 		responsesBody, err = json.Marshal(responsesReq)
 		if err != nil {

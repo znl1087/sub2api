@@ -93,6 +93,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	if err != nil {
 		return nil, fmt.Errorf("apply grok Free function-tool cache route: %w", err)
 	}
+	grokLineageKey := s.grokInvalidEncryptedContentLineageKey(c, account, cacheIdentity, "", cacheIdentityBody)
+	if strippedBody, strippedCount := s.stripGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, patchedBody); strippedCount > 0 {
+		patchedBody = strippedBody
+	}
 
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
@@ -109,6 +113,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 
 	upstreamStart := time.Now()
 	var resp *http.Response
+	var grokStrippedEncryptedDigests []string
 	for attempt := 0; ; attempt++ {
 		upstreamReq, buildErr := buildGrokResponsesRequest(upstreamCtx, c, account, patchedBody, token, cacheIdentity, s.cfg, s.settingService)
 		if buildErr != nil {
@@ -137,6 +142,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			break
 		}
 
+		candidateDigests := collectOpenAIEncryptedContentDigestsRaw(patchedBody)
 		var retryBody []byte
 		var changed bool
 		var trimErr error
@@ -153,6 +159,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			break
 		}
 
+		grokStrippedEncryptedDigests = candidateDigests
 		patchedBody = retryBody
 		slog.Info("grok_replay_decode_retry", "account_id", account.ID, "cache_identity_present", cacheIdentity != "")
 	}
@@ -191,6 +198,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			return nil, NewGrokUpstreamFailoverError(c, account, resp.StatusCode, resp.Header, respBody)
 		}
 		return s.handleErrorResponse(ctx, resp, c, account, patchedBody, upstreamModel)
+	}
+
+	if len(grokStrippedEncryptedDigests) > 0 {
+		s.markGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, grokStrippedEncryptedDigests)
 	}
 
 	// Attach model so rate-limit snapshots can fan out a team+model cool.
@@ -507,6 +518,84 @@ func trimGrokInvalidEncryptedContentRetryBody(body []byte) ([]byte, bool, error)
 	return retryBody, true, nil
 }
 
+// grokInvalidEncryptedContentLineageKey scopes poisoned encrypted_content
+// memory per Grok account + session/cache identity so an un-decodable blob
+// rejected on one account is proactively stripped on subsequent turns without
+// discarding newly returned valid reasoning ciphertext or affecting other accounts.
+func (s *OpenAIGatewayService) grokInvalidEncryptedContentLineageKey(
+	c *gin.Context,
+	account *Account,
+	grokCacheIdentity string,
+	promptCacheKey string,
+	body []byte,
+) string {
+	if account == nil || account.ID <= 0 {
+		return ""
+	}
+	sessionKey := strings.TrimSpace(grokCacheIdentity)
+	if sessionKey == "" {
+		sessionKey = strings.TrimSpace(promptCacheKey)
+	}
+	if sessionKey == "" && s != nil {
+		sessionKey = strings.TrimSpace(s.GenerateSessionHash(c, body))
+	}
+	if sessionKey == "" {
+		return ""
+	}
+	return fmt.Sprintf("grok:%d:%s", account.ID, sessionKey)
+}
+
+func (s *OpenAIGatewayService) stripGrokInvalidEncryptedContentLineage(
+	c *gin.Context,
+	account *Account,
+	lineageKey string,
+	body []byte,
+) ([]byte, int) {
+	if s == nil || account == nil || strings.TrimSpace(lineageKey) == "" || len(body) == 0 {
+		return body, 0
+	}
+	invalidDigests := s.sessionInvalidEncryptedContentDigests(getOpenAIGroupIDFromContext(c), lineageKey)
+	if len(invalidDigests) == 0 {
+		return body, 0
+	}
+	strippedBody, strippedCount, stripErr := stripOpenAIInvalidEncryptedContentRaw(body, invalidDigests)
+	if stripErr != nil {
+		slog.Info("grok_invalid_encrypted_lineage_strip_skip",
+			"account_id", account.ID,
+			"reason", "strip_error",
+			"error", stripErr.Error(),
+		)
+		return body, 0
+	}
+	if strippedCount > 0 {
+		slog.Info("grok_invalid_encrypted_lineage_strip",
+			"account_id", account.ID,
+			"stripped_items", strippedCount,
+		)
+	}
+	return strippedBody, strippedCount
+}
+
+func (s *OpenAIGatewayService) markGrokInvalidEncryptedContentLineage(
+	c *gin.Context,
+	account *Account,
+	lineageKey string,
+	digests []string,
+) {
+	if s == nil || account == nil || strings.TrimSpace(lineageKey) == "" || len(digests) == 0 {
+		return
+	}
+	s.markOpenAIWSInvalidEncryptedContentLineage(
+		getOpenAIGroupIDFromContext(c),
+		lineageKey,
+		digests,
+	)
+	slog.Info("grok_invalid_encrypted_lineage_recorded",
+		"account_id", account.ID,
+		"digests", len(digests),
+	)
+}
+
 func patchGrokResponsesBody(body []byte, upstreamModel string) ([]byte, error) {
 	return patchGrokResponsesBodyBase(body, upstreamModel)
 }
@@ -548,7 +637,7 @@ func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	for _, unsupportedField := range []string{"prompt_cache_retention", "safety_identifier", "metadata"} {
+	for _, unsupportedField := range []string{"prompt_cache_retention", "prompt_cache_options", "safety_identifier", "metadata"} {
 		if gjson.GetBytes(out, unsupportedField).Exists() {
 			out, err = sjson.DeleteBytes(out, unsupportedField)
 			if err != nil {

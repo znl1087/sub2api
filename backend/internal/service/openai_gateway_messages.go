@@ -283,7 +283,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			promptCacheKey = codexResult.PromptCacheKey
 		}
 		applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), apiKeyID, codexClientSessionID(c))
-		delete(reqBody, "prompt_cache_key")
+		if trimmedKey := strings.TrimSpace(promptCacheKey); trimmedKey != "" {
+			reqBody["prompt_cache_key"] = generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), trimmedKey))
+		} else {
+			delete(reqBody, "prompt_cache_key")
+		}
 		if shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
 			compatTurnState = s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
 		}
@@ -354,6 +358,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesBody = updatedBody
 	responsesReq.ServiceTier = normalizedOpenAIServiceTierValue(gjson.GetBytes(responsesBody, "service_tier").String())
 	grokCacheIdentity := ""
+	grokLineageKey := ""
 	if account.Platform == PlatformGrok {
 		grokIntentBody := responsesBody
 		grokCacheIdentity = resolveGrokCacheIdentity(c, grokIntentBody, promptCacheKey, upstreamModel)
@@ -368,6 +373,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		responsesBody, patchErr = applyGrokFreeMessagesFunctionToolCacheRoute(responsesBody, grokIntentBody, account, grokCacheIdentity)
 		if patchErr != nil {
 			return nil, fmt.Errorf("apply grok Free function-tool cache route: %w", patchErr)
+		}
+		grokLineageKey = s.grokInvalidEncryptedContentLineageKey(c, account, grokCacheIdentity, promptCacheKey, grokIntentBody)
+		if strippedBody, strippedCount := s.stripGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, responsesBody); strippedCount > 0 {
+			responsesBody = strippedBody
 		}
 	}
 
@@ -435,6 +444,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// account/cache identity. Match forwardGrokResponses: one strip+retry before
 	// treating the 400 as a hard failure / failover trigger.
 	var resp *http.Response
+	var grokStrippedEncryptedDigests []string
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			if account.Platform != PlatformGrok {
@@ -467,6 +477,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
 		}
+		candidateDigests := collectOpenAIEncryptedContentDigestsRaw(responsesBody)
 		retryBody, changed, trimErr := trimGrokInvalidEncryptedContentRetryBody(responsesBody)
 		if trimErr != nil {
 			return nil, fmt.Errorf("prepare Grok invalid encrypted_content retry: %w", trimErr)
@@ -475,6 +486,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
 		}
+		grokStrippedEncryptedDigests = candidateDigests
 		responsesBody = retryBody
 		logger.L().Info("openai messages: retrying after stripping invalid Grok encrypted_content",
 			zap.Int64("account_id", account.ID),
@@ -525,6 +537,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 		// Non-failover error: return Anthropic-formatted error to client
 		return s.handleAnthropicErrorResponse(resp, c, account, billingModel)
+	}
+	if account.Platform == PlatformGrok && len(grokStrippedEncryptedDigests) > 0 {
+		s.markGrokInvalidEncryptedContentLineage(c, account, grokLineageKey, grokStrippedEncryptedDigests)
 	}
 	if account.Platform == PlatformGrok && account.Type == AccountTypeOAuth && !account.IsShadow() {
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)

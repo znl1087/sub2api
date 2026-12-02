@@ -1179,10 +1179,10 @@ export default {
           hint: 'When enabled, fixes the session ID in metadata.user_id for 15 minutes, making upstream think requests come from the same session'
         },
         cacheTTLOverride: {
-          label: 'Cache TTL Override',
-          hint: 'Force all cache creation tokens to be billed as the selected TTL tier (5m or 1h)',
+          label: 'Cache TTL Override (Billing Only)',
+          hint: 'Overrides response usage and billing TTL only without modifying the upstream request body cache duration. To actually enable 1h upstream caching, enable "Anthropic Cache TTL Injection" in Global Settings.',
           target: 'Target TTL',
-          targetHint: 'Select the TTL tier for billing'
+          targetHint: 'Select the TTL tier for billing (does not modify upstream request body)'
         },
         customBaseUrl: {
           label: 'Custom Relay URL',
