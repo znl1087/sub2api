@@ -1030,6 +1030,43 @@ func runOutboundSessionR4Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 		require.Contains(t, rawAfter, `"version_token":"`+directRes.VersionToken+`"`)
 	})
 
+	// R6 / R3-2: Observing a legacy record with prev_account_id and prev_gen but no prev_version_token
+	// must NOT let an empty ExpectedVersionToken enter cross-account convergence or extend TTL.
+	t.Run("R6_LegacyPredecessorRequiresNonEmptyVersionToken", func(t *testing.T) {
+		scope := t.Name()
+		key := outboundSessionKey(scope)
+		const raw = `{"account_id":"102","session_id":"b-current","gen":"2","prev_account_id":"101","prev_gen":"1"}`
+		require.NoError(t, rdbA.Set(ctx, key, raw, 30*time.Second).Err())
+
+		current, err := cacheB.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.NotNil(t, current)
+		require.NotEmpty(t, current.VersionToken)
+		require.EqualValues(t, 101, current.PrevAccountID)
+		require.EqualValues(t, 1, current.PrevGen)
+		require.Empty(t, current.PrevVersionToken)
+
+		before := rdbA.PTTL(ctx, key).Val()
+		got, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 102, "initial", "rotated",
+			service.OutboundSessionResolveOptions{ExpectedAccountID: 101, ExpectedGen: 1}, time.Minute)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+		require.Nil(t, got)
+		require.LessOrEqual(t, rdbA.PTTL(ctx, key).Val(), before, "rejected tokenless predecessor convergence must not extend TTL")
+
+		// Control: versioned predecessor with matching non-empty prev_version_token still converges cleanly.
+		vScope := t.Name() + "_versioned_prev"
+		vKey := outboundSessionKey(vScope)
+		const vRaw = `{"account_id":"102","session_id":"b-versioned","gen":"2","version_token":"tok-b2","prev_account_id":"101","prev_gen":"1","prev_version_token":"tok-a1"}`
+		require.NoError(t, rdbA.Set(ctx, vKey, vRaw, 30*time.Second).Err())
+		converged, err := cacheB.ResolveAndBindOutboundSession(ctx, vScope, 102, "initial", "rotated",
+			service.OutboundSessionResolveOptions{ExpectedAccountID: 101, ExpectedGen: 1, ExpectedVersionToken: "tok-a1"}, time.Minute)
+		require.NoError(t, err)
+		require.NotNil(t, converged)
+		require.True(t, converged.AccountSwitched)
+		require.Equal(t, "b-versioned", converged.SessionID)
+		require.Equal(t, "tok-b2", converged.VersionToken)
+	})
+
 	// Steady-state read of an already-versioned record does zero writes (leaves raw bytes & TTL untouched).
 	t.Run("R4_SteadyStateObserveVersionedRecordIsReadOnly", func(t *testing.T) {
 		scope := t.Name()

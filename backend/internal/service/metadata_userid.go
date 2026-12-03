@@ -78,8 +78,9 @@ func ParseMetadataUserID(raw string) *ParsedUserID {
 }
 
 // ParseStructuredMetadataSession detects structured Claude metadata.user_id payloads carrying a
-// non-empty session_id even when device_id is missing or invalid (R3-4), while returning nil for
-// genuine opaque user IDs (plain strings or JSON objects without a non-empty string session_id).
+// non-empty session_id even when device_id is missing/invalid or the embedded JSON object is
+// malformed/truncated (R3-4), while returning nil for genuine opaque user IDs (plain strings or
+// JSON objects without a top-level non-empty string session_id).
 func ParseStructuredMetadataSession(raw string) *ParsedUserID {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -103,8 +104,9 @@ func ParseStructuredMetadataSession(raw string) *ParsedUserID {
 					}
 				}
 			}
+			return nil
 		}
-		return nil
+		return extractMalformedJSONMetadataSession(raw)
 	}
 	if m := partialLegacyUserIDWithAccountRegex.FindStringSubmatch(raw); m != nil {
 		if sid := sanitizeSessionID(m[3]); sid != "" {
@@ -125,6 +127,113 @@ func ParseStructuredMetadataSession(raw string) *ParsedUserID {
 		}
 	}
 	return nil
+}
+
+func scanJSONStringLiteral(s string, start int) (int, bool) {
+	if start >= len(s) || s[start] != '"' {
+		return start, false
+	}
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+			if i >= len(s) {
+				return len(s), false
+			}
+		case '"':
+			return i + 1, true
+		}
+	}
+	return len(s), false
+}
+
+func skipJSONSpaces(s string, i int) int {
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// extractMalformedJSONMetadataSession scans a malformed/truncated JSON object string starting with '{'
+// for a complete top-level string "session_id" field (while respecting JSON string literals and nesting
+// depth so string contents and nested objects are never misclassified as top-level metadata keys).
+func extractMalformedJSONMetadataSession(raw string) *ParsedUserID {
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	var (
+		sid   string
+		dev   string
+		acc   string
+		depth int
+	)
+	for i := 1; i < len(raw); {
+		switch raw[i] {
+		case '"':
+			end, ok := scanJSONStringLiteral(raw, i)
+			if !ok {
+				i = len(raw)
+				break
+			}
+			var key string
+			keyValid := json.Unmarshal([]byte(raw[i:end]), &key) == nil
+			j := skipJSONSpaces(raw, end)
+			if j < len(raw) && raw[j] == ':' {
+				v := skipJSONSpaces(raw, j+1)
+				if v < len(raw) && raw[v] == '"' {
+					vend, vok := scanJSONStringLiteral(raw, v)
+					if !vok {
+						i = len(raw)
+						break
+					}
+					if depth == 0 && keyValid {
+						var val string
+						if json.Unmarshal([]byte(raw[v:vend]), &val) == nil {
+							switch key {
+							case "session_id":
+								if cleaned := sanitizeSessionID(val); cleaned != "" {
+									sid = cleaned
+								}
+							case "device_id":
+								dev = strings.TrimSpace(val)
+							case "account_uuid":
+								acc = strings.TrimSpace(val)
+							}
+						}
+					}
+					i = vend
+					continue
+				}
+				i = j + 1
+				continue
+			}
+			i = end
+		case '{', '[':
+			depth++
+			i++
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	if sid == "" {
+		return nil
+	}
+	return &ParsedUserID{
+		DeviceID:    dev,
+		AccountUUID: acc,
+		SessionID:   sid,
+		IsNewFormat: true,
+	}
 }
 
 // FormatMetadataUserID builds a metadata.user_id string in the format

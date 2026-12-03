@@ -88,6 +88,11 @@ func TestParseStructuredMetadataSession(t *testing.T) {
 		{"json_session_only", `{"session_id":"` + sid + `"}`, sid, ""},
 		{"json_empty_device_with_acc", `{"device_id":"","account_uuid":"acc-1","session_id":"` + sid + `"}`, sid, "acc-1"},
 		{"json_escaped_session_key", `{"account_uuid":"","ses\u0073ion_id":"` + sid + `"}`, sid, ""},
+		{"json_malformed_missing_brace", `{"account_uuid":"","session_id":"` + sid + `"`, sid, ""},
+		{"json_malformed_with_uuid_missing_brace", `{"account_uuid":"40f94a1d-8f5a-42fa-bb33-b86cf6ec722b","session_id":"` + sid + `"`, sid, "40f94a1d-8f5a-42fa-bb33-b86cf6ec722b"},
+		{"json_malformed_nonstring_device_missing_brace", `{"device_id":123,"session_id":"` + sid + `"`, sid, ""},
+		{"json_malformed_escaped_key_missing_brace", `{"ses\u0073ion_id":"` + sid + `"`, sid, ""},
+		{"json_malformed_trailing_truncated_field", `{"account_uuid":"acc-3","session_id":"` + sid + `","extra":`, sid, "acc-3"},
 		{"legacy_short_device", "user_a1b2c3d4_account__session_" + sid, sid, ""},
 		{"legacy_empty_device", "user__account_acc-2_session_" + sid, sid, "acc-2"},
 		{"legacy_leading_account", "_account__session_" + sid, sid, ""},
@@ -115,6 +120,11 @@ func TestParseStructuredMetadataSession(t *testing.T) {
 		`{"account_uuid":"","session_id":"   "}`,
 		`{"account_uuid":"","session_id":12345}`,
 		`{"broken":`,
+		`{"account_uuid":"","session_id":"unterminated`,
+		`{"account_uuid":"","session_id":12345`,
+		`{"account_uuid":"","session_id":"   "`,
+		`{"note":"contains \"session_id\":\"` + sid + `\""`,
+		`{"nested":{"session_id":"` + sid + `"}`,
 	}
 	for _, raw := range opaqueCases {
 		t.Run("opaque/"+raw, func(t *testing.T) {

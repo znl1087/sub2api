@@ -962,10 +962,11 @@ if storedAcc == targetAcc and not forceRotate then
 		return {"OK", storedSID, storedGen, "0", finalVer}
 	end
 	-- 并发双请求同时执行跨账号切换 expectedAcc/expectedGen/expectedVer -> targetAcc 的收敛分支（R3-2）：
-	-- 必须严格满足 prev_account_id ~= account_id 且 prevVer == expectedVer，
-	-- 彻底杜绝强制 B->B 轮换后过时重试或空 expectedVer 通配误命中收敛分支！
+	-- 必须严格满足 prev_account_id ~= account_id、expectedVer 与 prevVer 均非空且精确相等，
+	-- 彻底杜绝强制 B->B 轮换后过时重试、旧无版本前驱记录或空 expectedVer 通配误命中收敛分支！
 	if prevAcc ~= "" and prevGen ~= "" and prevAcc ~= storedAcc and
 		expectedAcc ~= "" and expectedGen ~= "" and
+		expectedVer ~= "" and prevVer ~= "" and
 		prevAcc == expectedAcc and prevGen == expectedGen and
 		prevVer == expectedVer then
 		local finalVer = refresh_or_migrate()

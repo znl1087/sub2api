@@ -619,6 +619,9 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		if mimicClaudeCode {
 			fpHeaders = nil
 		}
+		if existing := claudeOAuthAttemptSessionFrom(c); existing != nil && existing.AccountID == account.ID && existing.OutboundSession != "" {
+			markClaudeOAuthBlockedAfterSessionResolve(c)
+		}
 		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, fpHeaders)
 		if err == nil {
 			ctFingerprint = fp
@@ -796,6 +799,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 
 	if c != nil && tokenType == "oauth" {
 		c.Set(claudeMimicDebugInfoKey, newClaudeMimicDebugLine(req, body, account, tokenType, mimicClaudeCode))
+		markClaudeOAuthBlockedAfterSessionResolve(c)
 	}
 	if s.debugClaudeMimicEnabled() {
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)

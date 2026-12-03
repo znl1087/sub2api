@@ -1093,11 +1093,12 @@ func ResolveAndBindOutboundSessionInMemory(
 			}, nil
 		}
 		// 并发双请求同时执行跨账号切换 expectedAccount/expectedGen/expectedVer -> target 的收敛分支（R3-2）：
-		// 严格要求 prev_account_id != account_id 且 prev_version_token == expectedVersionToken，
-		// 禁止同账号强制 B->B 轮换后过时重试或空 expectedVer 通配误命中收敛分支！
+		// 严格要求 prev_account_id != account_id、expectedVersionToken 与 prev_version_token 均非空且精确相等，
+		// 禁止同账号强制 B->B 轮换后过时重试、旧无版本前驱记录或空 expectedVer 通配误命中收敛分支！
 		if existing.PrevAccountID > 0 && existing.PrevGen > 0 &&
 			existing.PrevAccountID != existing.AccountID &&
 			opts.ExpectedAccountID > 0 && opts.ExpectedGen > 0 &&
+			opts.ExpectedVersionToken != "" && existing.PrevVersionToken != "" &&
 			existing.PrevAccountID == opts.ExpectedAccountID &&
 			existing.PrevGen == opts.ExpectedGen &&
 			existing.PrevVersionToken == opts.ExpectedVersionToken {

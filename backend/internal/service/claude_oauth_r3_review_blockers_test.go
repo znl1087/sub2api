@@ -771,6 +771,55 @@ func TestR4_2_InMemoryLegacyObservationAndNoEmptyTokenWildcard(t *testing.T) {
 	require.ErrorIs(t, err, ErrOutboundSessionConflict)
 }
 
+func TestR6_2_InMemoryLegacyPredecessorRequiresVersionToken(t *testing.T) {
+	store := map[string]*OutboundSessionBinding{
+		"legacy_prev": {
+			AccountID:     102,
+			SessionID:     "b-current",
+			Gen:           2,
+			PrevAccountID: 101,
+			PrevGen:       1,
+		},
+	}
+	var mu sync.Mutex
+
+	observed := GetOutboundSessionBindingInMemory(&mu, store, "legacy_prev")
+	require.NotNil(t, observed)
+	require.NotEmpty(t, observed.VersionToken)
+	require.EqualValues(t, 101, observed.PrevAccountID)
+	require.EqualValues(t, 1, observed.PrevGen)
+	require.Empty(t, observed.PrevVersionToken)
+
+	// Tokenless predecessor must NOT converge when ExpectedVersionToken is empty.
+	got, err := ResolveAndBindOutboundSessionInMemory(&mu, store, "legacy_prev", 102, "initial", "rotated", OutboundSessionResolveOptions{
+		ExpectedAccountID: 101,
+		ExpectedGen:       1,
+	})
+	require.ErrorIs(t, err, ErrOutboundSessionConflict)
+	require.Nil(t, got)
+
+	// Control: versioned predecessor with matching non-empty PrevVersionToken still converges cleanly.
+	store["versioned_prev"] = &OutboundSessionBinding{
+		AccountID:        102,
+		SessionID:        "b-versioned",
+		Gen:              2,
+		VersionToken:     "tok-b2",
+		PrevAccountID:    101,
+		PrevGen:          1,
+		PrevVersionToken: "tok-a1",
+	}
+	converged, err := ResolveAndBindOutboundSessionInMemory(&mu, store, "versioned_prev", 102, "initial", "rotated", OutboundSessionResolveOptions{
+		ExpectedAccountID:    101,
+		ExpectedGen:          1,
+		ExpectedVersionToken: "tok-a1",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, converged)
+	require.True(t, converged.AccountSwitched)
+	require.Equal(t, "b-versioned", converged.SessionID)
+	require.Equal(t, "tok-b2", converged.VersionToken)
+}
+
 func TestR4_4_ColdUnverifiedSingleTurnMessagesRequiresAffirmativeAssociation(t *testing.T) {
 	const (
 		sid     = "31415926-5358-4793-8384-626433832799"
