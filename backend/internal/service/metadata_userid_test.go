@@ -3,6 +3,9 @@
 package service
 
 import (
+	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -242,4 +245,297 @@ func TestParseFormat_RoundTrip_EmptyAccountUUID(t *testing.T) {
 	require.Equal(t, deviceID, parsed.DeviceID)
 	require.Equal(t, "", parsed.AccountUUID)
 	require.Equal(t, sessionID, parsed.SessionID)
+	require.True(t, parsed.IsCanonical)
+}
+
+func extractTestRawMetadataSession(t *testing.T, metadata string) *claudeOAuthRawSessionIdentity {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"metadata": map[string]string{"user_id": metadata},
+		"messages": []map[string]string{{"role": "user", "content": "first turn"}},
+	})
+	require.NoError(t, err)
+	return ExtractRawOAuthSessionIdentity(nil, body, nil)
+}
+
+func TestParseMetadataUserID_Round7ColdProofUnambiguity(t *testing.T) {
+	device := strings.Repeat("a", 64)
+	const accountUUID = "4a87cb11-3db6-4fdf-8222-ff28740bf19a"
+	const otherUUID = "99999999-3db6-4fdf-8222-ff28740bf19a"
+	const sid = "review-device-field-session"
+	const sid2 = "review-device-field-session-2"
+
+	account := &Account{ID: 1, Extra: map[string]any{
+		"account_uuid":         accountUUID,
+		ClaudeDeviceIDExtraKey: device,
+	}}
+
+	tests := []struct {
+		name          string
+		raw           string
+		wantParsed    bool
+		wantCanonical bool
+		wantKey       string
+		wantDevice    string
+		wantStandard  bool
+		wantColdAllow bool
+	}{
+		{
+			name:          "canonical",
+			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"session_id":%q}`, device, accountUUID, sid),
+			wantParsed:    true,
+			wantCanonical: true,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    device,
+			wantStandard:  true,
+			wantColdAllow: true,
+		},
+		{
+			name:          "short_field",
+			raw:           fmt.Sprintf(`{"device_id":"bad","account_uuid":%q,"session_id":%q}`, accountUUID, sid),
+			wantParsed:    true,
+			wantCanonical: true,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "null_field",
+			raw:           fmt.Sprintf(`{"device_id":null,"account_uuid":%q,"session_id":%q}`, accountUUID, sid),
+			wantParsed:    false,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "final_duplicate_is_null",
+			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"session_id":%q,"device_id":null}`, device, accountUUID, sid),
+			wantParsed:    false,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "duplicate_device_bad_then_valid",
+			raw:           fmt.Sprintf(`{"device_id":"bad","device_id":%q,"account_uuid":%q,"session_id":%q}`, device, accountUUID, sid),
+			wantParsed:    true,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "duplicate_case_folded_device_null",
+			raw:           fmt.Sprintf(`{"device_id":%q,"Device_ID":null,"account_uuid":%q,"session_id":%q}`, device, accountUUID, sid),
+			wantParsed:    false,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "single_account_uuid_null",
+			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":null,"session_id":%q}`, device, sid),
+			wantParsed:    false,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    device,
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "duplicate_account_uuid_null",
+			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"account_uuid":null,"session_id":%q}`, device, accountUUID, sid),
+			wantParsed:    false,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    device,
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "duplicate_account_uuid_two_values",
+			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"account_uuid":%q,"session_id":%q}`, device, otherUUID, accountUUID, sid),
+			wantParsed:    true,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "duplicate_session_id",
+			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"session_id":%q,"session_id":%q}`, device, accountUUID, sid, sid2),
+			wantParsed:    true,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid2,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "valid_case_folded_session_key",
+			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"Session_ID":%q}`, device, accountUUID, sid),
+			wantParsed:    true,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "valid_case_folded_device_key",
+			raw:           fmt.Sprintf(`{"Device_ID":%q,"account_uuid":%q,"session_id":%q}`, device, accountUUID, sid),
+			wantParsed:    true,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "valid_case_folded_account_key",
+			raw:           fmt.Sprintf(`{"device_id":%q,"Account_UUID":%q,"session_id":%q}`, device, accountUUID, sid),
+			wantParsed:    true,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "valid_missing_device_case_folded_session",
+			raw:           fmt.Sprintf(`{"account_uuid":%q,"Session_ID":%q}`, accountUUID, sid),
+			wantParsed:    false,
+			wantCanonical: false,
+			wantKey:       "ak:0|sess:" + sid,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "duplicate_session_ending_in_null",
+			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"session_id":%q,"session_id":null}`, device, accountUUID, sid),
+			wantParsed:    false,
+			wantCanonical: false,
+			wantKey:       fmt.Sprintf(`ak:0|uid_raw:{"device_id":%q,"account_uuid":%q,"session_id":%q,"session_id":null}`, device, accountUUID, sid),
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "genuine_opaque_string",
+			raw:           "alice_session_1",
+			wantParsed:    false,
+			wantCanonical: false,
+			wantKey:       "ak:0|uid_raw:alice_session_1",
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: true,
+		},
+		{
+			name:          "genuine_opaque_json",
+			raw:           `{"user":"opaque-42"}`,
+			wantParsed:    false,
+			wantCanonical: false,
+			wantKey:       `ak:0|uid_raw:{"user":"opaque-42"}`,
+			wantDevice:    "",
+			wantStandard:  false,
+			wantColdAllow: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := ParseMetadataUserID(tc.raw)
+			if tc.wantParsed {
+				require.NotNil(t, parsed)
+				require.Equal(t, tc.wantCanonical, parsed.IsCanonical)
+			} else {
+				require.Nil(t, parsed)
+			}
+
+			ident := extractTestRawMetadataSession(t, tc.raw)
+			require.Equal(t, tc.wantKey, ident.ClientSessionKey)
+			require.Equal(t, tc.wantDevice, ident.InboundDeviceID)
+			require.Equal(t, tc.wantStandard, ident.HasStandardMetadataUserID)
+			require.Equal(t, tc.wantColdAllow, isEligibleForColdStartPassthrough(ident, account, nil, false))
+		})
+	}
+}
+
+func TestParseStructuredMetadataSession_Round7MalformedRootBoundary(t *testing.T) {
+	device := strings.Repeat("a", 64)
+	const accountUUID = "4a87cb11-3db6-4fdf-8222-ff28740bf19a"
+	const rootSID = "review-root-session"
+
+	account := &Account{ID: 1, Extra: map[string]any{
+		"account_uuid":         accountUUID,
+		ClaudeDeviceIDExtraKey: device,
+	}}
+
+	validCaseFolded := fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"Session_ID":%q}`, device, accountUUID, rootSID)
+	parsed := ParseMetadataUserID(validCaseFolded)
+	require.NotNil(t, parsed)
+	require.Equal(t, rootSID, parsed.SessionID)
+	require.False(t, parsed.IsCanonical)
+
+	rootSessionCases := []struct {
+		name string
+		raw  string
+	}{
+		{"missing_final_brace", fmt.Sprintf(`{"session_id":%q`, rootSID)},
+		{"escaped_exact_key", fmt.Sprintf(`{"\u0073ession_id":%q`, rootSID)},
+		{"escaped_case_folded_key", fmt.Sprintf(`{"\u0053ession_ID":%q`, rootSID)},
+		{"missing_final_brace_case_folded", strings.TrimSuffix(validCaseFolded, "}")},
+		{"valid_root_then_trailing_field_like_text", fmt.Sprintf(`{"session_id":%q} "session_id":"review-trailing-text"`, rootSID)},
+		{"valid_root_then_second_json_object", fmt.Sprintf(`{"session_id":%q} {"session_id":"review-second-object"}`, rootSID)},
+		{"complete_canonical_root_then_trailing_text", fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"session_id":%q} "session_id":"trailing"`, device, accountUUID, rootSID)},
+		{"nested_session_id_ignored_before_root", fmt.Sprintf(`{"nested":{"session_id":"inner"},"session_id":%q`, rootSID)},
+		{"nested_session_id_ignored_after_root", fmt.Sprintf(`{"session_id":%q,"nested":{"session_id":"inner"}`, rootSID)},
+		{"braces_inside_string_do_not_close_root", fmt.Sprintf(`{"note":"} still root","session_id":%q`, rootSID)},
+		{"nested_braces_in_string_and_trailing_text", fmt.Sprintf(`{"nested":{"text":"}}}","session_id":"inner"},"Session_ID":%q} "session_id":"trailing"`, rootSID)},
+	}
+
+	for _, tc := range rootSessionCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, json.Valid([]byte(tc.raw)))
+			require.Nil(t, ParseMetadataUserID(tc.raw))
+
+			recovered := ParseStructuredMetadataSession(tc.raw)
+			require.NotNil(t, recovered)
+			require.Equal(t, rootSID, recovered.SessionID)
+			require.False(t, recovered.IsCanonical)
+
+			ident := extractTestRawMetadataSession(t, tc.raw)
+			require.Equal(t, "ak:0|sess:"+rootSID, ident.ClientSessionKey)
+			require.False(t, ident.HasStandardMetadataUserID)
+			require.False(t, isEligibleForColdStartPassthrough(ident, account, nil, false))
+		})
+	}
+
+	t.Run("nested_session_id_only_ignored", func(t *testing.T) {
+		raw := `{"nested":{"session_id":"inner"}}`
+		require.Nil(t, ParseMetadataUserID(raw))
+		require.Nil(t, ParseStructuredMetadataSession(raw))
+		ident := extractTestRawMetadataSession(t, raw)
+		require.Equal(t, "ak:0|uid_raw:"+raw, ident.ClientSessionKey)
+		require.True(t, isEligibleForColdStartPassthrough(ident, account, nil, false))
+	})
+
+	t.Run("truncated_session_id_overwritten_by_null_disallows_cold_passthrough", func(t *testing.T) {
+		raw := fmt.Sprintf(`{"session_id":%q,"session_id":null`, rootSID)
+		require.Nil(t, ParseMetadataUserID(raw))
+		require.Nil(t, ParseStructuredMetadataSession(raw))
+		ident := extractTestRawMetadataSession(t, raw)
+		require.False(t, ident.HasStandardMetadataUserID)
+		require.False(t, isEligibleForColdStartPassthrough(ident, account, nil, false))
+	})
 }

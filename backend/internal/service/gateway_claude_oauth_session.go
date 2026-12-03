@@ -37,6 +37,7 @@ type claudeOAuthRawSessionIdentity struct {
 	APIKeyID                   int64
 	HasExplicitKey             bool
 	HasStandardMetadataUserID  bool
+	HasMalformedClaudeMetadata bool
 	HasClaudeCodeSessionHeader bool
 	HasInboundRawSessionID     bool
 	PreviousResponseID         string
@@ -337,7 +338,7 @@ func isEligibleForColdStartPassthrough(rawIdent *claudeOAuthRawSessionIdentity, 
 	if isCountTokens || rawIdent == nil {
 		return false
 	}
-	if rawIdent.HasMultiTurnOrHistory || rawIdent.HasInboundPrevMsgID {
+	if rawIdent.HasMultiTurnOrHistory || rawIdent.HasInboundPrevMsgID || rawIdent.HasMalformedClaudeMetadata {
 		return false
 	}
 	if !rawIdent.HasInboundRawSessionID && !rawIdent.HasStandardMetadataUserID && !rawIdent.HasClaudeCodeSessionHeader {
@@ -449,24 +450,28 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 	}
 
 	// ① 标准 metadata.user_id 解析出的合法 SessionID；
-	//    同时校验 device_id 必须为合法 64 位十六进制（无效 device_id 如 "bad" 不满足正向冷直通证明），
-	//    并检测缺失/无效 device_id 或截断/畸形 JSON 中携带 Claude session_id 的半结构化 metadata.user_id（R3-4），
+	//    同时校验 device_id 必须为合法 64 位十六进制且 JSON 键名规范无歧义（无效 device_id、
+	//    重复键或非规范大小写键均不满足正向冷直通证明），并检测缺失/无效 device_id 或截断/畸形 JSON
+	//    中携带 Claude 元数据字段的半结构化 metadata.user_id（R3-4），
 	//    确保其不被当成普通不透明 uid_raw: 绕过冷启动正向归属校验与元数据重写。
 	var structuredUID *ParsedUserID
 	if rawUserID != "" {
 		if parsedUID := ParseMetadataUserID(rawUserID); parsedUID != nil {
+			sid := sanitizeSessionID(parsedUID.SessionID)
 			canonicalDeviceID, validDeviceID := CanonicalClaudeDeviceID(parsedUID.DeviceID)
-			ident.HasStandardMetadataUserID = validDeviceID
+			standard := validDeviceID && parsedUID.IsCanonical && sid != ""
+			ident.HasStandardMetadataUserID = standard
 			ident.InboundAccountUUID = strings.TrimSpace(parsedUID.AccountUUID)
-			if validDeviceID {
+			if standard {
 				ident.InboundDeviceID = canonicalDeviceID
 			}
-			if sid := sanitizeSessionID(parsedUID.SessionID); sid != "" {
+			if sid != "" {
 				ident.HasInboundRawSessionID = true
 				ident.ClientSessionKey = scope + "sess:" + sid
 				ident.HasExplicitKey = true
 				return ident
 			}
+			ident.HasMalformedClaudeMetadata = true
 		} else if partialUID := ParseStructuredMetadataSession(rawUserID); partialUID != nil {
 			structuredUID = partialUID
 			ident.HasInboundRawSessionID = true
@@ -474,6 +479,8 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 			if canonicalDeviceID, ok := CanonicalClaudeDeviceID(partialUID.DeviceID); ok {
 				ident.InboundDeviceID = canonicalDeviceID
 			}
+		} else if hasStructuredClaudeMetadataJSON(rawUserID) {
+			ident.HasMalformedClaudeMetadata = true
 		}
 	}
 

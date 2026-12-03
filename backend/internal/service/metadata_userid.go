@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -16,6 +18,7 @@ type ParsedUserID struct {
 	AccountUUID string // may be empty
 	SessionID   string // UUID
 	IsNewFormat bool   // true if the original was JSON format
+	IsCanonical bool   // true when all recognized fields are unambiguous and use exact canonical form
 }
 
 // legacyUserIDRegex matches the legacy user_id format:
@@ -39,6 +42,144 @@ type jsonUserID struct {
 	SessionID   string `json:"session_id"`
 }
 
+// jsonMetadataStringField tracks sequential top-level member occurrences for one
+// Claude metadata field using strict last-wins semantics (so a later null or
+// non-string clears any earlier string value) while recording duplicate or
+// non-canonical case occurrences.
+type jsonMetadataStringField struct {
+	count         int
+	nonExactCount int
+	lastIsString  bool
+	lastValue     string
+}
+
+func (f *jsonMetadataStringField) record(key, canonicalName string, isString bool, strVal string) {
+	f.count++
+	if key != canonicalName {
+		f.nonExactCount++
+	}
+	f.lastIsString = isString
+	if isString {
+		f.lastValue = strVal
+	} else {
+		f.lastValue = ""
+	}
+}
+
+func (f *jsonMetadataStringField) isExactSingleString() bool {
+	return f.count == 1 && f.nonExactCount == 0 && f.lastIsString
+}
+
+type jsonMetadataFields struct {
+	device  jsonMetadataStringField
+	account jsonMetadataStringField
+	session jsonMetadataStringField
+}
+
+func (f *jsonMetadataFields) record(key string, isString bool, strVal string) {
+	switch {
+	case strings.EqualFold(key, "device_id"):
+		f.device.record(key, "device_id", isString, strVal)
+	case strings.EqualFold(key, "account_uuid"):
+		f.account.record(key, "account_uuid", isString, strVal)
+	case strings.EqualFold(key, "session_id"):
+		f.session.record(key, "session_id", isString, strVal)
+	}
+}
+
+func (f *jsonMetadataFields) isCanonical() bool {
+	return f.device.isExactSingleString() &&
+		f.session.isExactSingleString() &&
+		(f.account.count == 0 || f.account.isExactSingleString())
+}
+
+func (f *jsonMetadataFields) hasAnyKnownKey() bool {
+	return f.device.count > 0 || f.account.count > 0 || f.session.count > 0
+}
+
+func (f *jsonMetadataFields) toPartialParsedUserID() *ParsedUserID {
+	if f == nil || !f.session.lastIsString {
+		return nil
+	}
+	sid := sanitizeSessionID(f.session.lastValue)
+	if sid == "" {
+		return nil
+	}
+	dev := ""
+	if f.device.lastIsString {
+		dev = strings.TrimSpace(f.device.lastValue)
+	}
+	acc := ""
+	if f.account.lastIsString {
+		acc = strings.TrimSpace(f.account.lastValue)
+	}
+	return &ParsedUserID{
+		DeviceID:    dev,
+		AccountUUID: acc,
+		SessionID:   sid,
+		IsNewFormat: true,
+		IsCanonical: false,
+	}
+}
+
+// parseJSONMetadataObject decodes a complete top-level JSON object member-by-member
+// in wire order with strict last-wins semantics and zero trailing tokens.
+func parseJSONMetadataObject(raw string) (*jsonMetadataFields, bool) {
+	if raw == "" || raw[0] != '{' || !json.Valid([]byte(raw)) {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, false
+	}
+
+	var fields jsonMetadataFields
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, false
+		}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return nil, false
+		}
+		trimmedVal := bytes.TrimSpace(rawVal)
+		var (
+			isString bool
+			strVal   string
+		)
+		if len(trimmedVal) > 0 && trimmedVal[0] == '"' {
+			if err := json.Unmarshal(trimmedVal, &strVal); err != nil {
+				return nil, false
+			}
+			isString = true
+		}
+		fields.record(key, isString, strVal)
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	endDelim, ok := endTok.(json.Delim)
+	if !ok || endDelim != '}' {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return &fields, true
+}
+
 // ParseMetadataUserID parses a metadata.user_id string in either format.
 // Returns nil if the input cannot be parsed.
 func ParseMetadataUserID(raw string) *ParsedUserID {
@@ -49,18 +190,25 @@ func ParseMetadataUserID(raw string) *ParsedUserID {
 
 	// Try JSON format first (starts with '{')
 	if raw[0] == '{' {
-		var j jsonUserID
-		if err := json.Unmarshal([]byte(raw), &j); err != nil {
+		fields, ok := parseJSONMetadataObject(raw)
+		if !ok {
 			return nil
 		}
-		if strings.TrimSpace(j.DeviceID) == "" || strings.TrimSpace(j.SessionID) == "" {
+		if !fields.device.lastIsString || strings.TrimSpace(fields.device.lastValue) == "" {
+			return nil
+		}
+		if !fields.session.lastIsString || strings.TrimSpace(fields.session.lastValue) == "" {
+			return nil
+		}
+		if fields.account.count > 0 && !fields.account.lastIsString {
 			return nil
 		}
 		return &ParsedUserID{
-			DeviceID:    j.DeviceID,
-			AccountUUID: j.AccountUUID,
-			SessionID:   j.SessionID,
+			DeviceID:    fields.device.lastValue,
+			AccountUUID: fields.account.lastValue,
+			SessionID:   fields.session.lastValue,
 			IsNewFormat: true,
+			IsCanonical: fields.isCanonical(),
 		}
 	}
 
@@ -74,6 +222,7 @@ func ParseMetadataUserID(raw string) *ParsedUserID {
 		AccountUUID: matches[2],
 		SessionID:   matches[3],
 		IsNewFormat: false,
+		IsCanonical: true,
 	}
 }
 
@@ -90,23 +239,11 @@ func ParseStructuredMetadataSession(raw string) *ParsedUserID {
 		return parsed
 	}
 	if raw[0] == '{' {
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(raw), &obj); err == nil && obj != nil {
-			if sidVal, ok := obj["session_id"].(string); ok {
-				if sid := sanitizeSessionID(sidVal); sid != "" {
-					dev, _ := obj["device_id"].(string)
-					acc, _ := obj["account_uuid"].(string)
-					return &ParsedUserID{
-						DeviceID:    strings.TrimSpace(dev),
-						AccountUUID: strings.TrimSpace(acc),
-						SessionID:   sid,
-						IsNewFormat: true,
-					}
-				}
-			}
-			return nil
+		fields, ok := parseJSONMetadataObject(raw)
+		if !ok {
+			fields = scanMalformedJSONMetadataObject(raw)
 		}
-		return extractMalformedJSONMetadataSession(raw)
+		return fields.toPartialParsedUserID()
 	}
 	if m := partialLegacyUserIDWithAccountRegex.FindStringSubmatch(raw); m != nil {
 		if sid := sanitizeSessionID(m[3]); sid != "" {
@@ -115,6 +252,7 @@ func ParseStructuredMetadataSession(raw string) *ParsedUserID {
 				AccountUUID: strings.TrimSpace(m[2]),
 				SessionID:   sid,
 				IsNewFormat: false,
+				IsCanonical: false,
 			}
 		}
 	}
@@ -123,10 +261,26 @@ func ParseStructuredMetadataSession(raw string) *ParsedUserID {
 			return &ParsedUserID{
 				SessionID:   sid,
 				IsNewFormat: false,
+				IsCanonical: false,
 			}
 		}
 	}
 	return nil
+}
+
+// hasStructuredClaudeMetadataJSON reports whether raw starts like a JSON object
+// and contains at least one top-level Claude metadata field (device_id, account_uuid,
+// or session_id, matched case-insensitively) within the root object.
+func hasStructuredClaudeMetadataJSON(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw[0] != '{' {
+		return false
+	}
+	fields, ok := parseJSONMetadataObject(raw)
+	if !ok {
+		fields = scanMalformedJSONMetadataObject(raw)
+	}
+	return fields != nil && fields.hasAnyKnownKey()
 }
 
 func scanJSONStringLiteral(s string, start int) (int, bool) {
@@ -159,81 +313,83 @@ func skipJSONSpaces(s string, i int) int {
 	return i
 }
 
-// extractMalformedJSONMetadataSession scans a malformed/truncated JSON object string starting with '{'
-// for a complete top-level string "session_id" field (while respecting JSON string literals and nesting
-// depth so string contents and nested objects are never misclassified as top-level metadata keys).
-func extractMalformedJSONMetadataSession(raw string) *ParsedUserID {
+// scanMalformedJSONMetadataObject scans a malformed or truncated JSON object string starting
+// with '{' strictly within the root object boundary, tracking container nesting depth and
+// respecting JSON string literals/escapes so string contents and nested objects are never
+// misclassified as top-level metadata keys and trailing text after the root '}' is never read.
+func scanMalformedJSONMetadataObject(raw string) *jsonMetadataFields {
 	if len(raw) == 0 || raw[0] != '{' {
 		return nil
 	}
-	var (
-		sid   string
-		dev   string
-		acc   string
-		depth int
-	)
-	for i := 1; i < len(raw); {
+	var fields jsonMetadataFields
+	stack := []byte{'{'}
+
+	for i := 1; i < len(raw) && len(stack) > 0; {
 		switch raw[i] {
 		case '"':
 			end, ok := scanJSONStringLiteral(raw, i)
 			if !ok {
-				i = len(raw)
-				break
+				return &fields
+			}
+			// Only inspect top-level object members (depth == 1 inside root '{').
+			if len(stack) != 1 || stack[0] != '{' {
+				i = end
+				continue
+			}
+			j := skipJSONSpaces(raw, end)
+			if j >= len(raw) || raw[j] != ':' {
+				i = end
+				continue
 			}
 			var key string
 			keyValid := json.Unmarshal([]byte(raw[i:end]), &key) == nil
-			j := skipJSONSpaces(raw, end)
-			if j < len(raw) && raw[j] == ':' {
-				v := skipJSONSpaces(raw, j+1)
-				if v < len(raw) && raw[v] == '"' {
-					vend, vok := scanJSONStringLiteral(raw, v)
-					if !vok {
-						i = len(raw)
-						break
+			v := skipJSONSpaces(raw, j+1)
+			if v < len(raw) && raw[v] == '"' {
+				vend, vok := scanJSONStringLiteral(raw, v)
+				if !vok {
+					if keyValid {
+						fields.record(key, false, "")
 					}
-					if depth == 0 && keyValid {
-						var val string
-						if json.Unmarshal([]byte(raw[v:vend]), &val) == nil {
-							switch key {
-							case "session_id":
-								if cleaned := sanitizeSessionID(val); cleaned != "" {
-									sid = cleaned
-								}
-							case "device_id":
-								dev = strings.TrimSpace(val)
-							case "account_uuid":
-								acc = strings.TrimSpace(val)
-							}
-						}
-					}
-					i = vend
-					continue
+					return &fields
 				}
-				i = j + 1
+				if keyValid {
+					var val string
+					if json.Unmarshal([]byte(raw[v:vend]), &val) == nil {
+						fields.record(key, true, val)
+					} else {
+						fields.record(key, false, "")
+					}
+				}
+				i = vend
 				continue
 			}
-			i = end
+			if keyValid {
+				fields.record(key, false, "")
+			}
+			i = v
 		case '{', '[':
-			depth++
+			stack = append(stack, raw[i])
 			i++
-		case '}', ']':
-			if depth > 0 {
-				depth--
+		case ']':
+			if len(stack) > 1 && stack[len(stack)-1] == '[' {
+				stack = stack[:len(stack)-1]
+			}
+			i++
+		case '}':
+			// Unwind any unclosed '[' inside the current '{' and close the enclosing '{'.
+			for len(stack) > 0 {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if top == '{' {
+					break
+				}
 			}
 			i++
 		default:
 			i++
 		}
 	}
-	if sid == "" {
-		return nil
-	}
-	return &ParsedUserID{
-		DeviceID:    dev,
-		AccountUUID: acc,
-		SessionID:   sid,
-		IsNewFormat: true,
-	}
+	return &fields
 }
 
 // FormatMetadataUserID builds a metadata.user_id string in the format
