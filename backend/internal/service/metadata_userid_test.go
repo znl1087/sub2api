@@ -3,12 +3,14 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // ============ ParseMetadataUserID Tests ============
@@ -343,20 +345,20 @@ func TestParseMetadataUserID_Round7ColdProofUnambiguity(t *testing.T) {
 		{
 			name:          "single_account_uuid_null",
 			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":null,"session_id":%q}`, device, sid),
-			wantParsed:    false,
+			wantParsed:    true,
 			wantCanonical: false,
 			wantKey:       "ak:0|sess:" + sid,
-			wantDevice:    device,
+			wantDevice:    "",
 			wantStandard:  false,
 			wantColdAllow: false,
 		},
 		{
 			name:          "duplicate_account_uuid_null",
 			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"account_uuid":null,"session_id":%q}`, device, accountUUID, sid),
-			wantParsed:    false,
+			wantParsed:    true,
 			wantCanonical: false,
 			wantKey:       "ak:0|sess:" + sid,
-			wantDevice:    device,
+			wantDevice:    "",
 			wantStandard:  false,
 			wantColdAllow: false,
 		},
@@ -537,5 +539,127 @@ func TestParseStructuredMetadataSession_Round7MalformedRootBoundary(t *testing.T
 		ident := extractTestRawMetadataSession(t, raw)
 		require.False(t, ident.HasStandardMetadataUserID)
 		require.False(t, isEligibleForColdStartPassthrough(ident, account, nil, false))
+	})
+}
+
+func TestParseMetadataUserID_Round8OptionalNullAccountCompat(t *testing.T) {
+	const sid = "11111111-1111-4111-8111-111111111111"
+	const priorAccountUUID = "4a87cb11-3db6-4fdf-8222-ff28740bf19a"
+	device := strings.Repeat("a", 64)
+
+	accountEmptyUUIDMatchingDevice := &Account{
+		ID:    1,
+		Extra: map[string]any{ClaudeDeviceIDExtraKey: device},
+	}
+	accountMatchingUUIDAndDevice := &Account{
+		ID: 2,
+		Extra: map[string]any{
+			"account_uuid":         priorAccountUUID,
+			ClaudeDeviceIDExtraKey: device,
+		},
+	}
+
+	compatCases := []struct {
+		name          string
+		raw           string
+		wantCanonical bool
+		wantColdAllow bool
+	}{
+		{
+			name:          "omitted_account_uuid",
+			raw:           fmt.Sprintf(`{"device_id":%q,"session_id":%q}`, device, sid),
+			wantCanonical: true,
+			wantColdAllow: true,
+		},
+		{
+			name:          "null_account_uuid",
+			raw:           fmt.Sprintf(`{"device_id":%q,"session_id":%q,"account_uuid":null}`, device, sid),
+			wantCanonical: false,
+			wantColdAllow: false,
+		},
+		{
+			name:          "duplicate_account_uuid_cleared_by_null",
+			raw:           fmt.Sprintf(`{"device_id":%q,"account_uuid":%q,"account_uuid":null,"session_id":%q}`, device, priorAccountUUID, sid),
+			wantCanonical: false,
+			wantColdAllow: false,
+		},
+	}
+
+	for _, tc := range compatCases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := ParseMetadataUserID(tc.raw)
+			require.NotNil(t, parsed)
+			require.Equal(t, device, parsed.DeviceID)
+			require.Equal(t, "", parsed.AccountUUID)
+			require.Equal(t, sid, parsed.SessionID)
+			require.True(t, parsed.IsNewFormat)
+			require.Equal(t, tc.wantCanonical, parsed.IsCanonical)
+
+			singleTurnBody := chatMetaRequestBody(chatMetaQuote(t, tc.raw))
+
+			t.Run("oauth_session_key_precedence_and_cold_gate", func(t *testing.T) {
+				c := chatMetaContext(singleTurnBody)
+				c.Request.Header.Set("X-Claude-Code-Session-Id", "differing-header-session")
+				identity := ExtractRawOAuthSessionIdentity(c, singleTurnBody, nil)
+				require.Equal(t, "ak:0|sess:"+sid, identity.ClientSessionKey)
+				require.Equal(t, "", identity.InboundAccountUUID)
+				require.Equal(t, tc.wantColdAllow, identity.HasStandardMetadataUserID)
+				require.Equal(t, tc.wantColdAllow, isEligibleForColdStartPassthrough(identity, accountEmptyUUIDMatchingDevice, nil, false))
+				require.False(t, isEligibleForColdStartPassthrough(identity, accountMatchingUUIDAndDevice, nil, false))
+			})
+
+			t.Run("sticky_hash_across_turns", func(t *testing.T) {
+				svc := &GatewayService{}
+				messageLists := []string{
+					`[{"role":"user","content":"first turn"}]`,
+					`[{"role":"user","content":"first turn"},{"role":"assistant","content":"reply"},{"role":"user","content":"next turn"}]`,
+				}
+				var hashes []string
+				for _, messages := range messageLists {
+					body := []byte(fmt.Sprintf(`{"model":"claude-sonnet-4-5","metadata":{"user_id":%q},"messages":%s}`, tc.raw, messages))
+					request, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
+					require.NoError(t, err)
+					request.SessionContext = &SessionContext{ClientIP: "192.0.2.10", APIKeyID: 42}
+					hashes = append(hashes, svc.GenerateSessionHash(request))
+				}
+				require.Equal(t, []string{sid, sid}, hashes)
+			})
+
+			t.Run("api_key_chat_completions_preserves_metadata", func(t *testing.T) {
+				upstream := chatMetaStreamUpstream()
+				svc := &GatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+				apiKeyAccount := &Account{
+					ID:          1,
+					Platform:    PlatformAnthropic,
+					Type:        AccountTypeAPIKey,
+					Credentials: map[string]any{"api_key": "sk-test"},
+				}
+				_, err := svc.ForwardAsChatCompletions(context.Background(), chatMetaContext(singleTurnBody), apiKeyAccount, singleTurnBody, nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.raw, gjson.GetBytes(upstream.lastBody, "metadata.user_id").String())
+			})
+		})
+	}
+
+	t.Run("invalid_account_uuid_types_and_required_null_fields_return_nil", func(t *testing.T) {
+		invalidCases := []struct {
+			name string
+			raw  string
+		}{
+			{"account_uuid_number", fmt.Sprintf(`{"device_id":%q,"account_uuid":123,"session_id":%q}`, device, sid)},
+			{"account_uuid_bool", fmt.Sprintf(`{"device_id":%q,"account_uuid":true,"session_id":%q}`, device, sid)},
+			{"account_uuid_array", fmt.Sprintf(`{"device_id":%q,"account_uuid":[],"session_id":%q}`, device, sid)},
+			{"account_uuid_object", fmt.Sprintf(`{"device_id":%q,"account_uuid":{},"session_id":%q}`, device, sid)},
+			{"device_id_null", fmt.Sprintf(`{"device_id":null,"session_id":%q}`, sid)},
+			{"session_id_null", fmt.Sprintf(`{"device_id":%q,"session_id":null}`, device)},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				require.Nil(t, ParseMetadataUserID(tc.raw))
+				ident := extractTestRawMetadataSession(t, tc.raw)
+				require.False(t, ident.HasStandardMetadataUserID)
+				require.False(t, isEligibleForColdStartPassthrough(ident, accountEmptyUUIDMatchingDevice, nil, false))
+			})
+		}
 	})
 }

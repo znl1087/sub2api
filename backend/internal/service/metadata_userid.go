@@ -50,15 +50,17 @@ type jsonMetadataStringField struct {
 	count         int
 	nonExactCount int
 	lastIsString  bool
+	lastIsNull    bool
 	lastValue     string
 }
 
-func (f *jsonMetadataStringField) record(key, canonicalName string, isString bool, strVal string) {
+func (f *jsonMetadataStringField) record(key, canonicalName string, isString, isNull bool, strVal string) {
 	f.count++
 	if key != canonicalName {
 		f.nonExactCount++
 	}
 	f.lastIsString = isString
+	f.lastIsNull = isNull
 	if isString {
 		f.lastValue = strVal
 	} else {
@@ -76,14 +78,14 @@ type jsonMetadataFields struct {
 	session jsonMetadataStringField
 }
 
-func (f *jsonMetadataFields) record(key string, isString bool, strVal string) {
+func (f *jsonMetadataFields) record(key string, isString, isNull bool, strVal string) {
 	switch {
 	case strings.EqualFold(key, "device_id"):
-		f.device.record(key, "device_id", isString, strVal)
+		f.device.record(key, "device_id", isString, isNull, strVal)
 	case strings.EqualFold(key, "account_uuid"):
-		f.account.record(key, "account_uuid", isString, strVal)
+		f.account.record(key, "account_uuid", isString, isNull, strVal)
 	case strings.EqualFold(key, "session_id"):
-		f.session.record(key, "session_id", isString, strVal)
+		f.session.record(key, "session_id", isString, isNull, strVal)
 	}
 }
 
@@ -155,6 +157,7 @@ func parseJSONMetadataObject(raw string) (*jsonMetadataFields, bool) {
 		trimmedVal := bytes.TrimSpace(rawVal)
 		var (
 			isString bool
+			isNull   bool
 			strVal   string
 		)
 		if len(trimmedVal) > 0 && trimmedVal[0] == '"' {
@@ -162,8 +165,10 @@ func parseJSONMetadataObject(raw string) (*jsonMetadataFields, bool) {
 				return nil, false
 			}
 			isString = true
+		} else if bytes.Equal(trimmedVal, []byte("null")) {
+			isNull = true
 		}
-		fields.record(key, isString, strVal)
+		fields.record(key, isString, isNull, strVal)
 	}
 
 	endTok, err := dec.Token()
@@ -200,7 +205,12 @@ func ParseMetadataUserID(raw string) *ParsedUserID {
 		if !fields.session.lastIsString || strings.TrimSpace(fields.session.lastValue) == "" {
 			return nil
 		}
-		if fields.account.count > 0 && !fields.account.lastIsString {
+		// Optional account_uuid may be omitted, a JSON string, or JSON null
+		// (matching encoding/json decoding into a string field while clearing
+		// any earlier value on duplicate account_uuid: null); explicit null
+		// remains non-canonical (IsCanonical == false) so cold-start
+		// passthrough is still rejected. Non-null non-string values fail.
+		if fields.account.count > 0 && !fields.account.lastIsString && !fields.account.lastIsNull {
 			return nil
 		}
 		return &ParsedUserID{
@@ -348,23 +358,23 @@ func scanMalformedJSONMetadataObject(raw string) *jsonMetadataFields {
 				vend, vok := scanJSONStringLiteral(raw, v)
 				if !vok {
 					if keyValid {
-						fields.record(key, false, "")
+						fields.record(key, false, false, "")
 					}
 					return &fields
 				}
 				if keyValid {
 					var val string
 					if json.Unmarshal([]byte(raw[v:vend]), &val) == nil {
-						fields.record(key, true, val)
+						fields.record(key, true, false, val)
 					} else {
-						fields.record(key, false, "")
+						fields.record(key, false, false, "")
 					}
 				}
 				i = vend
 				continue
 			}
 			if keyValid {
-				fields.record(key, false, "")
+				fields.record(key, false, false, "")
 			}
 			i = v
 		case '{', '[':
