@@ -1820,10 +1820,10 @@ func (s *GatewayService) initDebugGatewayBodyFile(path string) {
 //	SUB2API_DEBUG_GATEWAY_BODY=/tmp/gateway_debug.log     # 写入指定路径
 //
 // tag: "CLIENT_ORIGINAL" 或 "UPSTREAM_FORWARD"
-func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header, body []byte, extra map[string]string) {
+func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header, body []byte, extra map[string]string) bool {
 	f := s.debugGatewayBodyFile.Load()
 	if f == nil {
-		return
+		return false
 	}
 
 	var buf strings.Builder
@@ -1867,4 +1867,5 @@ func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header
 
 	// 写入文件（调试用，并发写入可能交错但不影响可读性）
 	_, _ = f.WriteString(buf.String())
+	return true
 }

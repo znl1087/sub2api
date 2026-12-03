@@ -18,9 +18,6 @@ import (
 // 27082B，opus-5-5 只有 6740B；4-5 代与 5 代 tools 也不同），所以取模板时必须带上
 // 出站模型 ID，走 profile.PromptForModel 的族匹配。
 
-// claudeVersionPromptBillingPrefix 标识 system[0] 的 billing 头块。
-const claudeVersionPromptBillingPrefix = "x-anthropic-billing-header"
-
 // applyClaudeVersionSystemPrompt 用账号版本的快照覆盖 system 里的身份句与主 prompt。
 //
 // 只处理"已经是 Claude Code 形状"的 body（含 billing 头块，或 system 直接是字符串）：
@@ -29,7 +26,25 @@ const claudeVersionPromptBillingPrefix = "x-anthropic-billing-header"
 //
 // 任何一步失败都返回原 body，不 panic、不半改。
 func applyClaudeVersionSystemPrompt(body []byte, profile claude.VersionProfile, modelID string) []byte {
+	return applyClaudeVersionSystemPromptForVersion(body, profile, modelID, "")
+}
+
+// applyClaudeVersionSystemPromptForVersion 在 applyClaudeVersionSystemPrompt 基础上增加
+// 出站版本号一致性、Fable 兜底防护和交互式 cli 身份句保护：
+//   - 出站版本号（outboundVersion）或 billing 块内 cc_version 与 profile.Version 不一致时，
+//     严禁跨版本硬贴旧模板；
+//   - claude-fable-* 模型若无显式 Fable 变体，严禁落回 4.5 代 default/prompt.txt 覆写；
+//   - system[0] 为 cc_entrypoint=cli 时，严禁把交互式 CLI 身份句覆写成 Agent SDK 身份句。
+func applyClaudeVersionSystemPromptForVersion(body []byte, profile claude.VersionProfile, modelID, outboundVersion string) []byte {
 	if len(body) == 0 {
+		return body
+	}
+	outboundVersion = strings.TrimSpace(outboundVersion)
+	profileVersion := strings.TrimSpace(profile.Version)
+	if outboundVersion != "" && profileVersion != "" && outboundVersion != profileVersion {
+		return body
+	}
+	if isAnthropicFableModel(modelID) && !profile.HasExplicitPromptVariant(modelID) {
 		return body
 	}
 	identity, prompt, _ := profile.PromptForModel(modelID)
@@ -75,6 +90,18 @@ func applyClaudeVersionSystemPrompt(body []byte, profile claude.VersionProfile, 
 		return body
 	}
 
+	// 若 billing 块自身声明的 cc_version 与 profile.Version 不一致，禁止跨版本覆写。
+	billingEntrypoint := ""
+	if billingIdx >= 0 {
+		billingText := blocks[billingIdx].Get("text").String()
+		if billingVer, ep, _, ok := extractBillingHeaderFieldsFromText(billingText); ok {
+			if billingVer != "" && profileVersion != "" && billingVer != profileVersion {
+				return body
+			}
+			billingEntrypoint = ep
+		}
+	}
+
 	// 真机报文固定是 [billing][身份句][主 prompt]，按位定位。
 	identityIdx, promptIdx := -1, longestIdx
 	if billingIdx >= 0 {
@@ -87,7 +114,9 @@ func applyClaudeVersionSystemPrompt(body []byte, profile claude.VersionProfile, 
 	}
 
 	// 只覆盖"看起来就是 Claude Code"的块：管理员自定义过的 system 保持不动。
-	if identity != "" && identityIdx >= 0 && looksLikeClaudeCodeIdentity(blocks[identityIdx].Get("text").String()) {
+	// 当 cc_entrypoint=cli 时，严禁把交互式 CLI 身份句覆写成 Agent SDK 身份句。
+	skipCLIIdentityOverwrite := billingEntrypoint == EntrypointCLI && isAgentSDKIdentityPrompt(identity)
+	if !skipCLIIdentityOverwrite && identity != "" && identityIdx >= 0 && looksLikeClaudeCodeIdentity(blocks[identityIdx].Get("text").String()) {
 		if next, ok := setJSONValueBytes(body, fmt.Sprintf("system.%d.text", identityIdx), identity); ok {
 			body = next
 		}
@@ -98,6 +127,10 @@ func applyClaudeVersionSystemPrompt(body []byte, profile claude.VersionProfile, 
 		}
 	}
 	return body
+}
+
+func isAgentSDKIdentityPrompt(text string) bool {
+	return strings.Contains(text, "Claude Agent SDK")
 }
 
 // looksLikeClaudeCodePrompt 判断一块 system 是不是 Claude Code 的主 prompt。
@@ -151,6 +184,6 @@ func claudeVersionToolsFor(profile claude.VersionProfile, modelID string) (strin
 }
 
 func isClaudeVersionBillingBlock(text string) bool {
-	return len(text) >= len(claudeVersionPromptBillingPrefix) &&
-		text[:len(claudeVersionPromptBillingPrefix)] == claudeVersionPromptBillingPrefix
+	_, ok := hasBillingHeaderPrefixBoundary(text)
+	return ok
 }

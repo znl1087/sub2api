@@ -33,7 +33,7 @@ import (
 // 并附带任意 metadata.user_id 字符串，从而绕过 mimicry。必须通过 ParseMetadataUserID
 // 验证格式才能确认是真正的 Claude Code 客户端。
 func isClaudeCodeClient(userAgent string, metadataUserID string) bool {
-	if !claudeCliUserAgentRe.MatchString(userAgent) {
+	if !isFirstPartyClaudeCLIUserAgent(userAgent) {
 		return false
 	}
 	return ParseMetadataUserID(metadataUserID) != nil
@@ -1022,6 +1022,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		// 兼容 Kimi cached_tokens → cache_read_input_tokens
 		if eventType == "message_start" {
 			if msg, ok := event["message"].(map[string]any); ok {
+				if msgID, ok := msg["id"].(string); ok && msgID != "" {
+					s.recordClaudeOAuthAssistantMessageOwner(ctx, c, account, msgID)
+				}
 				if u, ok := msg["usage"].(map[string]any); ok {
 					eventChanged = reconcileCachedTokens(u) || eventChanged
 				}
@@ -1605,6 +1608,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 
 	// 解析usage
 	var response struct {
+		ID    string      `json:"id"`
 		Usage ClaudeUsage `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
@@ -1612,6 +1616,9 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 			return nil, invalidNonStreamingJSONFailoverError(ctx, s.rateLimitService, resp, account, body, err, mappedModel)
 		}
 		return nil, fmt.Errorf("parse response: %w", err)
+	}
+	if response.ID != "" {
+		s.recordClaudeOAuthAssistantMessageOwner(ctx, c, account, response.ID)
 	}
 
 	mergeRawAnthropicCacheCreationUsage(gjson.GetBytes(body, "usage"), &response.Usage)

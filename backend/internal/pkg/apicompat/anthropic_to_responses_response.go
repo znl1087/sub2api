@@ -347,7 +347,9 @@ func ResponsesEventToSSE(evt ResponsesStreamEvent) (string, error) {
 
 func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
 	if evt.Message != nil {
-		state.ResponseID = evt.Message.ID
+		if !state.CreatedSent && state.ResponseID == "" {
+			state.ResponseID = evt.Message.ID
+		}
 		state.PreserveThinkingSignatures = state.PreserveThinkingSignatures || claude.IsOpus55(evt.Message.Model) || claude.IsSonnet55(evt.Message.Model) || claude.IsHaiku55(evt.Message.Model) || claude.IsFable52(evt.Message.Model) || claude.IsMythos52(evt.Message.Model)
 		if state.Model == "" {
 			state.Model = evt.Message.Model

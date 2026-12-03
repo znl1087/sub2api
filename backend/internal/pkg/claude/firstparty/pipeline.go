@@ -34,6 +34,9 @@ type Options struct {
 	PromptID string
 	// PreviousMessageID 是本会话上一条回复的 id，写进 `diagnostics`。
 	PreviousMessageID string
+	// SuppressPreviousMessageID 为 true（账号切换场景）时，强制将 diagnostics.previous_message_id
+	// 置为 null，禁止沿用入站已有 diagnostics 或从历史 assistant 消息/header 回填上一账号的 msg_id。
+	SuppressPreviousMessageID bool
 	// Subagent 表示子代理轮。
 	Subagent bool
 	// TurnIndex 强制指定 `cc_turn_index`；空则按 body 自己数。
@@ -167,11 +170,15 @@ func Apply(body []byte, opts Options) (Result, error) {
 	// 先把计费版本与出站 UA 同步，再按最终 body 重算指纹。
 	out = SyncVersion(out, opts.Version)
 	out = RefreshAttribution(out)
-	out = ApplyDiagnostics(out, opts.PreviousMessageID)
+	out = ApplyDiagnosticsWithOptions(out, opts.PreviousMessageID, opts.SuppressPreviousMessageID)
 
 	result.OneHour = HasLongTTL(out)
 	out = Reorder(out)
 	// 最后一步：对最终出站字节重算 `cch`（占位符在就写）。
+	// 避免原地改写调用方传入的原始 body 切片（防止 failover 复用原始 body 时被污染）。
+	if len(out) > 0 && len(body) > 0 && &out[0] == &body[0] {
+		out = append([]byte(nil), out...)
+	}
 	ApplyCCH(out)
 	result.Body = out
 	return result, nil

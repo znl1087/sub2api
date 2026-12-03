@@ -454,3 +454,60 @@ func TestAnthropicEventToResponses_ToolCallArgumentsDoneMatchesDeltas(t *testing
 			done, streamed)
 	}
 }
+
+func TestAnthropicEventToResponses_RepeatedMessageStartPreservesAnchoredID(t *testing.T) {
+	state := NewAnthropicEventToResponsesState()
+
+	var events []ResponsesStreamEvent
+	feed := func(evt *AnthropicStreamEvent) {
+		events = append(events, AnthropicEventToResponsesEvents(evt, state)...)
+	}
+
+	idx := 0
+	feed(&AnthropicStreamEvent{
+		Type:    "message_start",
+		Message: &AnthropicResponse{ID: "msg_first_anchored", Model: "claude-opus-5-5"},
+	})
+	feed(&AnthropicStreamEvent{
+		Type:    "message_start",
+		Message: &AnthropicResponse{ID: "msg_second_unpersisted", Model: "claude-sonnet-4-5"},
+	})
+	feed(&AnthropicStreamEvent{
+		Type:         "content_block_start",
+		Index:        &idx,
+		ContentBlock: &AnthropicContentBlock{Type: "text", Text: ""},
+	})
+	feed(&AnthropicStreamEvent{
+		Type:  "content_block_delta",
+		Index: &idx,
+		Delta: &AnthropicDelta{Type: "text_delta", Text: "ok"},
+	})
+	feed(&AnthropicStreamEvent{Type: "content_block_stop", Index: &idx})
+	feed(&AnthropicStreamEvent{Type: "message_delta", Delta: &AnthropicDelta{StopReason: "end_turn"}})
+	feed(&AnthropicStreamEvent{Type: "message_stop"})
+
+	var createdIDs, completedIDs []string
+	var completedModel string
+	for _, e := range events {
+		switch e.Type {
+		case "response.created":
+			createdIDs = append(createdIDs, e.Response.ID)
+		case "response.completed":
+			completedIDs = append(completedIDs, e.Response.ID)
+			completedModel = e.Response.Model
+		}
+	}
+
+	if len(createdIDs) != 1 || createdIDs[0] != "msg_first_anchored" {
+		t.Fatalf("response.created IDs = %v, want [msg_first_anchored]", createdIDs)
+	}
+	if len(completedIDs) != 1 || completedIDs[0] != "msg_first_anchored" {
+		t.Fatalf("response.completed IDs = %v, want [msg_first_anchored]", completedIDs)
+	}
+	if completedModel != "claude-opus-5-5" {
+		t.Fatalf("response.completed model = %q, want claude-opus-5-5", completedModel)
+	}
+	if state.ResponseID != "msg_first_anchored" {
+		t.Fatalf("state.ResponseID = %q, want msg_first_anchored", state.ResponseID)
+	}
+}

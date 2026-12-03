@@ -5,14 +5,18 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -83,36 +87,68 @@ func isAcceptableFingerprintUserAgent(ua string) bool {
 	return major <= currentMajor+maxClaudeCLIMajorVersionSkew
 }
 
+// sanitizeClaudeCLIUserAgent 将 claude-cli UA 括号部分严格归一化为第一方白名单形态：
+// 仅保留标准 "(external, cli)" 或 "(external, sdk-cli)"；任何第三方 harness / agent-sdk
+// 后缀（如 t3-code、orca、agent-sdk/*、claude-desktop-3p、sdk-ts）或裸版本均归一化为
+// "claude-cli/<ver> (external, sdk-cli)"，避免毒化账号级 Redis 指纹。
+func sanitizeClaudeCLIUserAgent(ua string) (string, bool) {
+	trimmed := strings.TrimSpace(ua)
+	if extractProduct(trimmed) != claudeCLIUserAgentProduct {
+		return ua, false
+	}
+	version := ExtractCLIVersion(trimmed)
+	if version == "" || !claudeCLIUAVersionPrefixRegex.MatchString(trimmed) {
+		return ua, false
+	}
+	entrypoint, _ := parseClaudeCLIUAEntrypoint(trimmed)
+	if entrypoint != EntrypointCLI {
+		entrypoint = EntrypointSDKCLI
+	}
+	canonical := claudeCLIUserAgentProduct + "/" + version + " (external, " + entrypoint + ")"
+	return canonical, canonical != ua
+}
+
+// parseClaudeCLIUAEntrypoint 解析 claude-cli UA 的第一方入口形态。
+// 仅当括号部分精确为 "(external, cli)" 或 "(external, sdk-cli)" 时返回对应入口名；
+// 含第三方 harness / agent-sdk 后缀或其它形态时返回 entrypoint=""、isClaudeCLI=true。
+func parseClaudeCLIUAEntrypoint(ua string) (entrypoint string, isClaudeCLI bool) {
+	trimmed := strings.TrimSpace(ua)
+	if extractProduct(trimmed) != claudeCLIUserAgentProduct {
+		return "", false
+	}
+	loc := claudeCLIUAVersionPrefixRegex.FindStringIndex(trimmed)
+	if loc == nil {
+		return "", false
+	}
+	suffix := strings.TrimSpace(trimmed[loc[1]:])
+	switch suffix {
+	case "(external, cli)":
+		return EntrypointCLI, true
+	case "(external, sdk-cli)":
+		return EntrypointSDKCLI, true
+	default:
+		return "", true
+	}
+}
+
 // floorClaudeCLIUserAgentVersion 把 claude-cli UA 中的版本号抬升到运行期生效版本
-// （claude.EffectiveCLIVersion()）下限：低于下限时就地升到下限并返回 changed=true，否则原样返回。
-//
-// 为什么需要这条：账号级指纹"只升不降"、活跃账号懒续期后近乎永不过期，且系统内没有重置
-// 入口，defaultFingerprint 只在首次创建指纹时使用。存量账号缓存里的 claude-cli 版本停留在
-// 历史值（如 claude-cli/2.1.220），客户端送来更旧的版本时 isNewerVersion 不会触发升级——
-// 仅升 CLICurrentVersion 常量对所有已有账号完全无效，上游按指纹 UA 做客户端版本闸门
-// （如 Fable 5.1 要求 >= 2.1.251）时旧指纹永远过不去。
-//
-// 约束：
-//   - 只对 claude-cli 产品生效，其它产品一律不动，避免误伤别的合法客户端；
-//   - 只升不降：版本等于或高于 CLICurrentVersion（含客户端上报的更新版本）时不做任何改动；
-//   - 只替换 claude-cli/ 后的版本号段，UA 其余部分（如 "(external, claude-desktop-3p,
-//     agent-sdk/0.3.100)"）原样保留，不重建整个字符串、不退化为 defaultFingerprint.UserAgent；
-//   - X-Stainless-* 字段不在此处理，维持调用方的既有 merge 语义。
+// （claude.EffectiveCLIVersion()）下限，并同时清洗非第一方括号后缀。
 func floorClaudeCLIUserAgentVersion(ua string) (string, bool) {
 	if extractProduct(ua) != claudeCLIUserAgentProduct {
 		return ua, false
 	}
+	sanitized, sanitizedChanged := sanitizeClaudeCLIUserAgent(ua)
 	// 用 EffectiveCLIVersion()（面板/同步的运行期值，经 IsSupportedCLIVersion
 	// 校验、恒 >= 内置基线）而非静态基线 CLICurrentVersion：
 	// 运行期同步到更高版本后，存量低版本指纹才能被抬到新版本；"只升不降"语义不变。
 	floor := claude.EffectiveCLIVersion()
 	floorUA := claudeCLIUserAgentProduct + "/" + floor
-	// isNewerVersion(floor, ua) 为 true 当且仅当下限版本严格高于 ua：
-	// ua 等于或高于下限、产品名不一致、或版本无法解析时都不做改动。
-	if !isNewerVersion(floorUA, ua) {
-		return ua, false
+	// isNewerVersion(floor, sanitized) 为 true 当且仅当下限版本严格高于 sanitized：
+	// sanitized 等于或高于下限、产品名不一致、或版本无法解析时都不做版本抬升。
+	if !isNewerVersion(floorUA, sanitized) {
+		return sanitized, sanitizedChanged
 	}
-	floored := claudeCLIUAVersionPrefixRegex.ReplaceAllString(ua, "${1}/"+floor)
+	floored := claudeCLIUAVersionPrefixRegex.ReplaceAllString(sanitized, "${1}/"+floor)
 	if floored == ua {
 		return ua, false
 	}
@@ -120,7 +156,8 @@ func floorClaudeCLIUserAgentVersion(ua string) (string, bool) {
 }
 
 // pinUserAgentVersion 把 UA 的 claude-cli 版本段抬到至少 version（只升不降），
-// 保留 UA 其余部分；UA 不是 claude-cli、或版本段无法定位时整体换成该版本的标准形态。
+// 同时将 claude-cli 括号部分清洗为第一方白名单形态；UA 不是 claude-cli、或版本段
+// 无法定位时整体换成该版本的标准形态。
 //
 // 为什么是"只升不降"而不是"必须正好是它"：
 //   - 客户端版本低于账号绑定版本 → 抬到账号版本，否则与 billing cc_version 打脸；
@@ -132,17 +169,18 @@ func floorClaudeCLIUserAgentVersion(ua string) (string, bool) {
 func pinUserAgentVersion(ua, version string) (string, bool) {
 	version = strings.TrimSpace(version)
 	if version == "" {
-		return ua, false
+		return sanitizeClaudeCLIUserAgent(ua)
 	}
 	if extractProduct(ua) != claudeCLIUserAgentProduct || !claudeCLIUAVersionPrefixRegex.MatchString(ua) {
 		pinned := claudeCLIUserAgentProduct + "/" + version + " (external, sdk-cli)"
 		return pinned, pinned != ua
 	}
+	sanitized, _ := sanitizeClaudeCLIUserAgent(ua)
 	floorUA := claudeCLIUserAgentProduct + "/" + version
-	if !isNewerVersion(floorUA, ua) {
-		return ua, false // 客户端版本已不低于账号版本，保持原样
+	if !isNewerVersion(floorUA, sanitized) {
+		return sanitized, sanitized != ua // 客户端版本已不低于账号版本，保持清洗后的形态
 	}
-	pinned := claudeCLIUAVersionPrefixRegex.ReplaceAllString(ua, "${1}/"+version)
+	pinned := claudeCLIUAVersionPrefixRegex.ReplaceAllString(sanitized, "${1}/"+version)
 	return pinned, pinned != ua
 }
 
@@ -196,17 +234,956 @@ func cloneFingerprint(fp *Fingerprint) *Fingerprint {
 	return &clone
 }
 
+// OutboundSessionBinding 记录单个客户端会话当前绑定的上游账号、出站 Claude session UUID、
+// 单调代次、跨重建唯一版本令牌（version_token）以及上一次切换来源（prev_account_id / prev_gen / prev_version_token）。
+// JSON 序列化时所有整型字段均以精确十进制字符串保存，彻底避免 Redis Lua IEEE-754 double 精度丢失；
+// 反序列化兼容旧版安全整数格式及缺失 gen / version_token 的旧记录。
+type OutboundSessionBinding struct {
+	AccountID        int64  `json:"account_id"`
+	SessionID        string `json:"session_id"`
+	Gen              int64  `json:"gen,omitempty"`
+	VersionToken     string `json:"version_token,omitempty"`
+	PrevAccountID    int64  `json:"prev_account_id,omitempty"`
+	PrevGen          int64  `json:"prev_gen,omitempty"`
+	PrevVersionToken string `json:"prev_version_token,omitempty"`
+}
+
+const (
+	maxOutboundASCIITokenLength          = 128
+	maxOutboundSessionJSONContainerDepth = 64
+	maxOutboundInt64Str                  = "9223372036854775807"
+	maxLegacySafeJSONInt64Str            = "9007199254740991" // 2^53 - 1，与 Lua 精确整数范围严格等价
+)
+
+func isValidOutboundASCIIToken(s string) bool {
+	if len(s) == 0 || len(s) > maxOutboundASCIITokenLength {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidOutboundSessionID 校验出站 session_id 为长度 1..128 的纯可打印非空白 ASCII（0x21..0x7e），
+// 与 Redis Lua 脚本保持字节级一致，拒绝所有 ASCII/Unicode 空白（含 U+00A0）及控制字符（R3-3）。
+func IsValidOutboundSessionID(s string) bool {
+	return isValidOutboundASCIIToken(s)
+}
+
+// IsValidOutboundVersionToken 校验跨重建唯一 version_token 为长度 1..128 的纯可打印非空白 ASCII（0x21..0x7e）。
+func IsValidOutboundVersionToken(s string) bool {
+	return isValidOutboundASCIIToken(s)
+}
+
+func isValidPositiveInt64DecimalStr(s string, maxStr string) bool {
+	n := len(s)
+	if n == 0 || n > len(maxStr) || s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < n; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	if n == len(maxStr) && s > maxStr {
+		return false
+	}
+	return true
+}
+
+type outboundJSONFieldKind uint8
+
+const (
+	outboundJSONFieldOther outboundJSONFieldKind = iota
+	outboundJSONFieldString
+	outboundJSONFieldNumber
+)
+
+type outboundJSONField struct {
+	kind outboundJSONFieldKind
+	str  string
+	raw  string
+}
+
+func isOutboundSessionCanonicalKey(k string) bool {
+	switch k {
+	case "account_id", "session_id", "gen", "version_token", "prev_account_id", "prev_gen", "prev_version_token":
+		return true
+	default:
+		return false
+	}
+}
+
+func skipStrictJSONWS(data []byte, i int) int {
+	n := len(data)
+	for i < n {
+		switch data[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func parseStrictJSONHex4(data []byte, i int) (uint32, bool) {
+	if i+4 > len(data) {
+		return 0, false
+	}
+	var val uint32
+	for k := 0; k < 4; k++ {
+		b := data[i+k]
+		var d uint32
+		switch {
+		case b >= '0' && b <= '9':
+			d = uint32(b - '0')
+		case b >= 'A' && b <= 'F':
+			d = uint32(b - 'A' + 10)
+		case b >= 'a' && b <= 'f':
+			d = uint32(b - 'a' + 10)
+		default:
+			return 0, false
+		}
+		val = (val << 4) | d
+	}
+	return val, true
+}
+
+// parseStrictJSONString enforces the shared Go/Redis-Lua strict RFC 8259 string policy (R3-3):
+//   - rejects unescaped control characters (< 0x20) and unknown escapes;
+//   - rejects unpaired UTF-16 surrogate escapes (\uD800..\uDBFF without immediately following \uDC00..\uDFFF,
+//     or lone \uDC00..\uDFFF) at every nesting level (keys and values);
+//   - accepts valid surrogate pairs and decodes them to UTF-8;
+//   - rejects invalid raw UTF-8 byte sequences (including overlong encodings, > U+10FFFF, and raw UTF-8 surrogates).
+func parseStrictJSONString(data []byte, i int, needDecode bool) (int, string, bool) {
+	n := len(data)
+	if i >= n || data[i] != '"' {
+		return 0, "", false
+	}
+	i++
+	segStart := i
+	var buf []byte
+	for i < n {
+		b := data[i]
+		if b == '"' {
+			if !needDecode {
+				return i + 1, "", true
+			}
+			if len(buf) == 0 {
+				return i + 1, string(data[segStart:i]), true
+			}
+			buf = append(buf, data[segStart:i]...)
+			return i + 1, string(buf), true
+		}
+		if b < 0x20 {
+			return 0, "", false
+		}
+		if b == '\\' {
+			if needDecode && i > segStart {
+				buf = append(buf, data[segStart:i]...)
+			}
+			if i+1 >= n {
+				return 0, "", false
+			}
+			switch data[i+1] {
+			case '"':
+				if needDecode {
+					buf = append(buf, '"')
+				}
+				i += 2
+			case '\\':
+				if needDecode {
+					buf = append(buf, '\\')
+				}
+				i += 2
+			case '/':
+				if needDecode {
+					buf = append(buf, '/')
+				}
+				i += 2
+			case 'b':
+				if needDecode {
+					buf = append(buf, '\b')
+				}
+				i += 2
+			case 'f':
+				if needDecode {
+					buf = append(buf, '\f')
+				}
+				i += 2
+			case 'n':
+				if needDecode {
+					buf = append(buf, '\n')
+				}
+				i += 2
+			case 'r':
+				if needDecode {
+					buf = append(buf, '\r')
+				}
+				i += 2
+			case 't':
+				if needDecode {
+					buf = append(buf, '\t')
+				}
+				i += 2
+			case 'u':
+				u1, ok := parseStrictJSONHex4(data, i+2)
+				if !ok {
+					return 0, "", false
+				}
+				if u1 >= 0xDC00 && u1 <= 0xDFFF {
+					return 0, "", false
+				}
+				cp := rune(u1)
+				i += 6
+				if u1 >= 0xD800 && u1 <= 0xDBFF {
+					if i+6 > n || data[i] != '\\' || data[i+1] != 'u' {
+						return 0, "", false
+					}
+					u2, ok := parseStrictJSONHex4(data, i+2)
+					if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
+						return 0, "", false
+					}
+					cp = rune(0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00))
+					i += 6
+				}
+				if needDecode {
+					buf = utf8.AppendRune(buf, cp)
+				}
+			default:
+				return 0, "", false
+			}
+			if needDecode {
+				segStart = i
+			}
+			continue
+		}
+		if b < 0x80 {
+			i++
+			continue
+		}
+		// Strict RFC 3629 UTF-8 validation for raw non-ASCII bytes
+		switch {
+		case b >= 0xC2 && b <= 0xDF:
+			if i+1 >= n {
+				return 0, "", false
+			}
+			b2 := data[i+1]
+			if b2 < 0x80 || b2 > 0xBF {
+				return 0, "", false
+			}
+			i += 2
+		case b >= 0xE0 && b <= 0xEF:
+			if i+2 >= n {
+				return 0, "", false
+			}
+			b2, b3 := data[i+1], data[i+2]
+			if b3 < 0x80 || b3 > 0xBF {
+				return 0, "", false
+			}
+			if b == 0xE0 {
+				if b2 < 0xA0 || b2 > 0xBF {
+					return 0, "", false
+				}
+			} else if b == 0xED {
+				if b2 < 0x80 || b2 > 0x9F {
+					return 0, "", false
+				}
+			} else if b2 < 0x80 || b2 > 0xBF {
+				return 0, "", false
+			}
+			i += 3
+		case b >= 0xF0 && b <= 0xF4:
+			if i+3 >= n {
+				return 0, "", false
+			}
+			b2, b3, b4 := data[i+1], data[i+2], data[i+3]
+			if b3 < 0x80 || b3 > 0xBF || b4 < 0x80 || b4 > 0xBF {
+				return 0, "", false
+			}
+			if b == 0xF0 {
+				if b2 < 0x90 || b2 > 0xBF {
+					return 0, "", false
+				}
+			} else if b == 0xF4 {
+				if b2 < 0x80 || b2 > 0x8F {
+					return 0, "", false
+				}
+			} else if b2 < 0x80 || b2 > 0xBF {
+				return 0, "", false
+			}
+			i += 4
+		default:
+			return 0, "", false
+		}
+	}
+	return 0, "", false
+}
+
+func validateStrictJSONNumber(data []byte, i int) (int, bool) {
+	n := len(data)
+	if i >= n {
+		return 0, false
+	}
+	if data[i] == '-' {
+		i++
+		if i >= n {
+			return 0, false
+		}
+	}
+	if data[i] == '0' {
+		i++
+		if i < n && data[i] >= '0' && data[i] <= '9' {
+			return 0, false
+		}
+	} else if data[i] >= '1' && data[i] <= '9' {
+		i++
+		for i < n && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, false
+	}
+	if i < n && data[i] == '.' {
+		i++
+		if i >= n || data[i] < '0' || data[i] > '9' {
+			return 0, false
+		}
+		for i < n && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	}
+	if i < n && (data[i] == 'e' || data[i] == 'E') {
+		i++
+		if i < n && (data[i] == '+' || data[i] == '-') {
+			i++
+		}
+		if i >= n || data[i] < '0' || data[i] > '9' {
+			return 0, false
+		}
+		for i < n && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+// parseStrictOutboundSessionJSON parses and validates a top-level JSON object using the exact same
+// iterative RFC 8259 grammar, container nesting limit (maxOutboundSessionJSONContainerDepth = 64,
+// counting containers '{' and '[' only), UTF-16 surrogate pair / UTF-8 rules, case-sensitive canonical
+// key matching, and last-wins duplicate key semantics as Redis Lua (R3-3).
+func parseStrictOutboundSessionJSON(data []byte) (map[string]outboundJSONField, error) {
+	const (
+		frameObjStart uint8 = 1
+		frameObjAfter uint8 = 2
+		frameArrStart uint8 = 3
+		frameArrAfter uint8 = 4
+	)
+	n := len(data)
+	i := skipStrictJSONWS(data, 0)
+	if i >= n || data[i] != '{' {
+		return nil, errors.New("outbound session binding must be an object")
+	}
+	i++
+
+	var stack [maxOutboundSessionJSONContainerDepth]uint8
+	depth := 1
+	stack[0] = frameObjStart
+	expectValue := false
+	topKey := ""
+	fields := make(map[string]outboundJSONField, 7)
+
+	for depth > 0 {
+		i = skipStrictJSONWS(data, i)
+		if i >= n {
+			return nil, errors.New("unexpected end of outbound session JSON")
+		}
+
+		if expectValue {
+			isTopField := depth == 1 && topKey != ""
+			b := data[i]
+			switch {
+			case b == '{':
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				if depth >= maxOutboundSessionJSONContainerDepth {
+					return nil, errors.New("outbound session JSON exceeds max container nesting depth")
+				}
+				stack[depth] = frameObjStart
+				depth++
+				expectValue = false
+				i++
+			case b == '[':
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				if depth >= maxOutboundSessionJSONContainerDepth {
+					return nil, errors.New("outbound session JSON exceeds max container nesting depth")
+				}
+				stack[depth] = frameArrStart
+				depth++
+				expectValue = false
+				i++
+			case b == '"':
+				nextI, decoded, ok := parseStrictJSONString(data, i, isTopField)
+				if !ok {
+					return nil, errors.New("invalid JSON string in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldString, str: decoded}
+					topKey = ""
+				}
+				i = nextI
+				expectValue = false
+			case b == '-' || (b >= '0' && b <= '9'):
+				nextI, ok := validateStrictJSONNumber(data, i)
+				if !ok {
+					return nil, errors.New("invalid JSON number in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldNumber, raw: string(data[i:nextI])}
+					topKey = ""
+				}
+				i = nextI
+				expectValue = false
+			case b == 't':
+				if i+4 > n || string(data[i:i+4]) != "true" {
+					return nil, errors.New("invalid JSON literal in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				i += 4
+				expectValue = false
+			case b == 'f':
+				if i+5 > n || string(data[i:i+5]) != "false" {
+					return nil, errors.New("invalid JSON literal in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				i += 5
+				expectValue = false
+			case b == 'n':
+				if i+4 > n || string(data[i:i+4]) != "null" {
+					return nil, errors.New("invalid JSON literal in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				i += 4
+				expectValue = false
+			default:
+				return nil, errors.New("unexpected token in outbound session JSON value")
+			}
+			continue
+		}
+
+		frame := stack[depth-1]
+		b := data[i]
+		switch frame {
+		case frameObjStart:
+			if b == '}' {
+				i++
+				depth--
+			} else if b == '"' {
+				nextI, keyStr, ok := parseStrictJSONString(data, i, depth == 1)
+				if !ok {
+					return nil, errors.New("invalid JSON object key in outbound session binding")
+				}
+				i = skipStrictJSONWS(data, nextI)
+				if i >= n || data[i] != ':' {
+					return nil, errors.New("expected ':' after object key in outbound session binding")
+				}
+				i++
+				stack[depth-1] = frameObjAfter
+				if depth == 1 {
+					if isOutboundSessionCanonicalKey(keyStr) {
+						topKey = keyStr
+					} else {
+						topKey = ""
+					}
+				}
+				expectValue = true
+			} else {
+				return nil, errors.New("expected object key or '}' in outbound session binding")
+			}
+		case frameObjAfter:
+			if b == '}' {
+				i++
+				depth--
+			} else if b == ',' {
+				i = skipStrictJSONWS(data, i+1)
+				if i >= n || data[i] != '"' {
+					return nil, errors.New("expected object key after ',' in outbound session binding")
+				}
+				nextI, keyStr, ok := parseStrictJSONString(data, i, depth == 1)
+				if !ok {
+					return nil, errors.New("invalid JSON object key in outbound session binding")
+				}
+				i = skipStrictJSONWS(data, nextI)
+				if i >= n || data[i] != ':' {
+					return nil, errors.New("expected ':' after object key in outbound session binding")
+				}
+				i++
+				if depth == 1 {
+					if isOutboundSessionCanonicalKey(keyStr) {
+						topKey = keyStr
+					} else {
+						topKey = ""
+					}
+				}
+				expectValue = true
+			} else {
+				return nil, errors.New("expected ',' or '}' in outbound session binding")
+			}
+		case frameArrStart:
+			if b == ']' {
+				i++
+				depth--
+			} else {
+				stack[depth-1] = frameArrAfter
+				expectValue = true
+			}
+		case frameArrAfter:
+			if b == ']' {
+				i++
+				depth--
+			} else if b == ',' {
+				i++
+				expectValue = true
+			} else {
+				return nil, errors.New("expected ',' or ']' in outbound session binding")
+			}
+		}
+	}
+
+	if skipStrictJSONWS(data, i) != n {
+		return nil, errors.New("trailing characters after outbound session JSON object")
+	}
+	return fields, nil
+}
+
+func parseStrictPositiveInt64Field(f outboundJSONField) (int64, error) {
+	switch f.kind {
+	case outboundJSONFieldString:
+		if !isValidPositiveInt64DecimalStr(f.str, maxOutboundInt64Str) {
+			return 0, fmt.Errorf("invalid positive int64 string %q", f.str)
+		}
+		val, err := strconv.ParseInt(f.str, 10, 64)
+		if err != nil || val <= 0 {
+			return 0, fmt.Errorf("out-of-range int64 %q", f.str)
+		}
+		return val, nil
+	case outboundJSONFieldNumber:
+		if !isValidPositiveInt64DecimalStr(f.raw, maxLegacySafeJSONInt64Str) {
+			return 0, fmt.Errorf("unsafe or non-integer legacy number %q", f.raw)
+		}
+		val, err := strconv.ParseInt(f.raw, 10, 64)
+		if err != nil || val <= 0 {
+			return 0, fmt.Errorf("out-of-range legacy int64 %q", f.raw)
+		}
+		return val, nil
+	default:
+		return 0, errors.New("expected positive integer string or safe integer literal")
+	}
+}
+
+// MarshalJSON 将所有整型标识以精确十进制字符串编码，保证全宽 int64 在 Redis Lua 中无损比较。
+func (b OutboundSessionBinding) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		AccountID        string `json:"account_id"`
+		SessionID        string `json:"session_id"`
+		Gen              string `json:"gen,omitempty"`
+		VersionToken     string `json:"version_token,omitempty"`
+		PrevAccountID    string `json:"prev_account_id,omitempty"`
+		PrevGen          string `json:"prev_gen,omitempty"`
+		PrevVersionToken string `json:"prev_version_token,omitempty"`
+	}
+	w := wire{
+		AccountID:        strconv.FormatInt(b.AccountID, 10),
+		SessionID:        b.SessionID,
+		VersionToken:     b.VersionToken,
+		PrevVersionToken: b.PrevVersionToken,
+	}
+	if b.Gen > 0 {
+		w.Gen = strconv.FormatInt(b.Gen, 10)
+	}
+	if b.PrevAccountID > 0 {
+		w.PrevAccountID = strconv.FormatInt(b.PrevAccountID, 10)
+	}
+	if b.PrevGen > 0 {
+		w.PrevGen = strconv.FormatInt(b.PrevGen, 10)
+	}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON 与 Redis Lua 共用同一套严格 RFC 8259 接收策略（最大容器嵌套深度 64、严格 UTF-16 代理对与 UTF-8、
+// 大小写敏感顶层规范键、后出现覆盖先出现、全宽十进制正整数字符串或安全旧数值、纯可打印非空白 ASCII 令牌）。
+func (b *OutboundSessionBinding) UnmarshalJSON(data []byte) error {
+	fields, err := parseStrictOutboundSessionJSON(data)
+	if err != nil {
+		return err
+	}
+	accField, ok := fields["account_id"]
+	if !ok {
+		return errors.New("missing account_id")
+	}
+	accID, err := parseStrictPositiveInt64Field(accField)
+	if err != nil {
+		return fmt.Errorf("invalid account_id: %w", err)
+	}
+	sidField, ok := fields["session_id"]
+	if !ok || sidField.kind != outboundJSONFieldString || !IsValidOutboundSessionID(sidField.str) {
+		return errors.New("invalid session_id")
+	}
+	var gen int64 = 1
+	if genField, exists := fields["gen"]; exists {
+		gen, err = parseStrictPositiveInt64Field(genField)
+		if err != nil {
+			return fmt.Errorf("invalid gen: %w", err)
+		}
+	}
+	var verToken string
+	if verField, exists := fields["version_token"]; exists {
+		if verField.kind != outboundJSONFieldString || !IsValidOutboundVersionToken(verField.str) {
+			return errors.New("invalid version_token")
+		}
+		verToken = verField.str
+	}
+	var prevAccID int64
+	if prevAccField, exists := fields["prev_account_id"]; exists {
+		prevAccID, err = parseStrictPositiveInt64Field(prevAccField)
+		if err != nil {
+			return fmt.Errorf("invalid prev_account_id: %w", err)
+		}
+	}
+	var prevGen int64
+	if prevGenField, exists := fields["prev_gen"]; exists {
+		prevGen, err = parseStrictPositiveInt64Field(prevGenField)
+		if err != nil {
+			return fmt.Errorf("invalid prev_gen: %w", err)
+		}
+	}
+	var prevVerToken string
+	if prevVerField, exists := fields["prev_version_token"]; exists {
+		if prevVerField.kind != outboundJSONFieldString || !IsValidOutboundVersionToken(prevVerField.str) {
+			return errors.New("invalid prev_version_token")
+		}
+		prevVerToken = prevVerField.str
+	}
+	b.AccountID = accID
+	b.SessionID = sidField.str
+	b.Gen = gen
+	b.VersionToken = verToken
+	b.PrevAccountID = prevAccID
+	b.PrevGen = prevGen
+	b.PrevVersionToken = prevVerToken
+	return nil
+}
+
+// OutboundSessionResolveOptions 描述原子代次 CAS 状态机的输入选项。
+type OutboundSessionResolveOptions struct {
+	ForceRotate bool
+	// ExpectedAbsent 显式声明调用方在观察阶段观测到共享键缺失（与未做观察严格区分，R3-2）。
+	// 键已被其他并发冷启动请求写入不同账号或已发生轮换时，必须拒绝覆盖并返回 ErrOutboundSessionConflict。
+	ExpectedAbsent       bool
+	ExpectedAccountID    int64
+	ExpectedGen          int64
+	ExpectedVersionToken string
+	// InitialGen 指定冷启动新建绑定时的起始代次（默认 1；直通模式绑定丢失且请求非全新单轮或为 CountTokens 时为 2，
+	// 强制生成新随机 UUID v4 并进入已轮换非直通状态）。
+	InitialGen int64
+}
+
+// OutboundSessionResolution 表示本次出站 session_id 解析结果。
+type OutboundSessionResolution struct {
+	SessionID       string
+	Gen             int64
+	VersionToken    string
+	AccountSwitched bool
+}
+
+// ErrOutboundSessionUnavailable 表示共享出站会话绑定存储（Redis）不可用，
+// 调用方必须 fail-closed（返回可重试错误，绝不静默复用旧确定性 UUID 或发出未落库漂移 UUID）。
+var ErrOutboundSessionUnavailable = errors.New("outbound session binding store unavailable")
+
+// ErrOutboundSessionConflict 表示原子代次 CAS 校验失败（如迟到请求试图覆盖已生效的新账号绑定，
+// 或同号重试期望的代次已被外部并发请求推进），调用方必须走可重试 503 终止路径，绝不覆盖或发送过时代次。
+var ErrOutboundSessionConflict = errors.New("outbound session binding conflict")
+
+// IsOutboundSessionRetryableError 报告错误是否属于出站会话绑定相关的可重试 503 终止错误。
+func IsOutboundSessionRetryableError(err error) bool {
+	return errors.Is(err, ErrOutboundSessionUnavailable) || errors.Is(err, ErrOutboundSessionConflict)
+}
+
+const outboundSessionBindingTTL = 24 * time.Hour
+
 // IdentityCache defines cache operations for identity service
 type IdentityCache interface {
 	GetFingerprint(ctx context.Context, accountID int64) (*Fingerprint, error)
 	SetFingerprint(ctx context.Context, accountID int64, fp *Fingerprint) error
-	// GetMaskedSessionID 获取固定的会话ID（用于会话ID伪装功能）
-	// 返回的 sessionID 是一个 UUID 格式的字符串
-	// 如果不存在或已过期（15分钟无请求），返回空字符串
+	// GetMaskedSessionID 获取固定的会话ID（旧账号级接口，已由按会话隔离的 OutboundSessionBinding 取代）
 	GetMaskedSessionID(ctx context.Context, accountID int64) (string, error)
-	// SetMaskedSessionID 设置固定的会话ID，TTL 为 15 分钟
-	// 每次调用都会刷新 TTL
+	// SetMaskedSessionID 设置固定的会话ID（旧账号级接口，已由按会话隔离的 OutboundSessionBinding 取代）
 	SetMaskedSessionID(ctx context.Context, accountID int64, sessionID string) error
+	// GetOutboundSessionBinding 观察当前共享绑定（选路/开局阶段读取 expectedAccountID / expectedGen）。
+	// 键不存在或已过期时返回 (nil, nil)；真实存储故障时返回 error。
+	GetOutboundSessionBinding(ctx context.Context, sessionKey string) (*OutboundSessionBinding, error)
+	// ResolveAndBindOutboundSession 用单条原子操作（生产环境为单条 Redis Lua 脚本）执行代次 CAS 状态机：
+	//   - 不存在 → expectedGen>0 返回 ErrOutboundSessionConflict；否则写入 {account_id, session_id, gen: initialGen} + EX ttl；
+	//   - 坏绑定（语法错、小数 gen、空白/控制字符 sid、越界数值）→ 绝不 EXPIRE，原子 DEL 后按有界失效重建或返回冲突；
+	//   - 同号续聊 → 校验 expectedGen（允许同一并发切换 prev_account_id/prev_gen 收敛返回 switched=true），仅 EXPIRE 续期；
+	//     若代次已被外部推进则返回 ErrOutboundSessionConflict；
+	//   - 换号或 forceRotate → 仅当 expectedGen==0 或匹配 stored.gen/account_id 时原子递增 gen 并记录 prev_account_id/prev_gen；
+	//     迟到请求不匹配时拒绝覆盖并返回 ErrOutboundSessionConflict。
+	ResolveAndBindOutboundSession(
+		ctx context.Context,
+		sessionKey string,
+		accountID int64,
+		initialUUID string,
+		rotatedUUID string,
+		opts OutboundSessionResolveOptions,
+		ttl time.Duration,
+	) (*OutboundSessionResolution, error)
+	// SetOutboundMessageAccount 记录某 Anthropic OAuth 响应产出的 assistant msg_... 归属账号。
+	SetOutboundMessageAccount(ctx context.Context, messageKey string, accountID int64, ttl time.Duration) error
+	// GetOutboundMessageAccount 查询 assistant msg_... 的归属账号；不存在返回 (0, false, nil)。
+	GetOutboundMessageAccount(ctx context.Context, messageKey string) (int64, bool, error)
+	// SetResponsesSessionAnchor 记录 Responses 响应 ID 到根会话键的映射（受 API Key 范围隔离）。
+	SetResponsesSessionAnchor(ctx context.Context, anchorKey string, rootSessionKey string, ttl time.Duration) error
+	// GetResponsesSessionAnchor 反查 Responses previous_response_id 对应的根会话键。
+	GetResponsesSessionAnchor(ctx context.Context, anchorKey string) (string, bool, error)
+}
+
+// ResolveAndBindOutboundSessionInMemory 实现与 Redis Lua 严格等价的互斥原子 CAS 状态机，
+// 供 s.cache == nil（纯内存单测场景）及内存测试 mock 共用。
+func ResolveAndBindOutboundSessionInMemory(
+	mu *sync.Mutex,
+	store map[string]*OutboundSessionBinding,
+	sessionKey string,
+	accountID int64,
+	initialUUID string,
+	rotatedUUID string,
+	opts OutboundSessionResolveOptions,
+) (*OutboundSessionResolution, error) {
+	if accountID <= 0 {
+		return nil, fmt.Errorf("invalid target account_id: %d", accountID)
+	}
+	if opts.ExpectedAccountID < 0 || opts.ExpectedGen < 0 {
+		return nil, fmt.Errorf("invalid outbound session CAS expectation: account=%d gen=%d", opts.ExpectedAccountID, opts.ExpectedGen)
+	}
+	if opts.ExpectedVersionToken != "" && !IsValidOutboundVersionToken(opts.ExpectedVersionToken) {
+		return nil, fmt.Errorf("invalid outbound session expected version_token")
+	}
+	if opts.ExpectedAbsent && (opts.ExpectedAccountID > 0 || opts.ExpectedGen > 0 || opts.ExpectedVersionToken != "") {
+		return nil, errors.New("conflicting outbound session CAS expectation: expected_absent with present expectation")
+	}
+	initialGen := opts.InitialGen
+	if initialGen <= 0 {
+		initialGen = 1
+	}
+	newVersionToken := generateRandomUUID()
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+
+	hasPresentExpectation := opts.ExpectedAccountID > 0 || opts.ExpectedGen > 0 || opts.ExpectedVersionToken != ""
+
+	coldStart := func(fromCorrupt bool) (*OutboundSessionResolution, error) {
+		if hasPresentExpectation {
+			return nil, ErrOutboundSessionConflict
+		}
+		sid := initialUUID
+		switched := false
+		if opts.ForceRotate || initialGen > 1 || fromCorrupt {
+			sid = rotatedUUID
+			if !IsValidOutboundSessionID(sid) {
+				sid = generateRandomUUID()
+			}
+			switched = true
+		} else if !IsValidOutboundSessionID(sid) {
+			sid = generateRandomUUID()
+		}
+		store[sessionKey] = &OutboundSessionBinding{
+			AccountID:    accountID,
+			SessionID:    sid,
+			Gen:          initialGen,
+			VersionToken: newVersionToken,
+		}
+		return &OutboundSessionResolution{
+			SessionID:       sid,
+			Gen:             initialGen,
+			VersionToken:    newVersionToken,
+			AccountSwitched: switched,
+		}, nil
+	}
+
+	existing := store[sessionKey]
+	if existing == nil {
+		return coldStart(false)
+	}
+
+	// 校验已存绑定完整性（与 Redis Lua 先校验后续期语义严格等价）
+	storedGen := existing.Gen
+	if storedGen == 0 {
+		storedGen = 1 // 兼容内存测试未显式填 Gen 的旧夹具
+	}
+	if existing.AccountID <= 0 || storedGen <= 0 || !IsValidOutboundSessionID(existing.SessionID) ||
+		(existing.VersionToken != "" && !IsValidOutboundVersionToken(existing.VersionToken)) ||
+		(existing.PrevVersionToken != "" && !IsValidOutboundVersionToken(existing.PrevVersionToken)) ||
+		existing.PrevAccountID < 0 || existing.PrevGen < 0 {
+		delete(store, sessionKey)
+		return coldStart(true)
+	}
+
+	ensureVersionToken := func() string {
+		if existing.Gen == 0 {
+			existing.Gen = storedGen
+		}
+		if existing.VersionToken == "" {
+			existing.VersionToken = newVersionToken
+		}
+		return existing.VersionToken
+	}
+
+	storedSID := existing.SessionID
+	storedVer := existing.VersionToken
+
+	// 显式观察到键缺失（ExpectedAbsent=true），但此刻键已被其他并发冷启动请求写入（R3-2）：
+	//   - 若已写入同账号的初始冷启动绑定且未发生过轮换（prev 为空）且不降低 initialGen 保护，可安全收敛复用；
+	//   - 否则（不同账号如迟到 A 撞上 B/gen1、forceRotate、或已轮换）必须拒绝覆盖返回 ErrOutboundSessionConflict！
+	if opts.ExpectedAbsent {
+		if existing.AccountID == accountID && !opts.ForceRotate &&
+			existing.PrevAccountID == 0 && existing.PrevGen == 0 &&
+			(initialGen == 1 || storedGen == initialGen) {
+			finalVer := ensureVersionToken()
+			return &OutboundSessionResolution{
+				SessionID:       storedSID,
+				Gen:             storedGen,
+				VersionToken:    finalVer,
+				AccountSwitched: storedGen > 1,
+			}, nil
+		}
+		return nil, ErrOutboundSessionConflict
+	}
+
+	if existing.AccountID == accountID && !opts.ForceRotate {
+		genMatch := opts.ExpectedGen == 0 || storedGen == opts.ExpectedGen
+		accMatch := opts.ExpectedAccountID == 0 || existing.AccountID == opts.ExpectedAccountID
+		verMatch := storedVer == opts.ExpectedVersionToken
+		if !hasPresentExpectation || (genMatch && accMatch && verMatch) {
+			finalVer := ensureVersionToken()
+			return &OutboundSessionResolution{
+				SessionID:       storedSID,
+				Gen:             storedGen,
+				VersionToken:    finalVer,
+				AccountSwitched: false,
+			}, nil
+		}
+		// 并发双请求同时执行跨账号切换 expectedAccount/expectedGen/expectedVer -> target 的收敛分支（R3-2）：
+		// 严格要求 prev_account_id != account_id、expectedVersionToken 与 prev_version_token 均非空且精确相等，
+		// 禁止同账号强制 B->B 轮换后过时重试、旧无版本前驱记录或空 expectedVer 通配误命中收敛分支！
+		if existing.PrevAccountID > 0 && existing.PrevGen > 0 &&
+			existing.PrevAccountID != existing.AccountID &&
+			opts.ExpectedAccountID > 0 && opts.ExpectedGen > 0 &&
+			opts.ExpectedVersionToken != "" && existing.PrevVersionToken != "" &&
+			existing.PrevAccountID == opts.ExpectedAccountID &&
+			existing.PrevGen == opts.ExpectedGen &&
+			existing.PrevVersionToken == opts.ExpectedVersionToken {
+			finalVer := ensureVersionToken()
+			return &OutboundSessionResolution{
+				SessionID:       storedSID,
+				Gen:             storedGen,
+				VersionToken:    finalVer,
+				AccountSwitched: true,
+			}, nil
+		}
+		return nil, ErrOutboundSessionConflict
+	}
+
+	// 换号或显式 forceRotate：校验期望代次、账号与跨重建 version_token，严禁空 expectedVer 通配匹配带版本记录
+	if hasPresentExpectation {
+		genMatch := opts.ExpectedGen == 0 || storedGen == opts.ExpectedGen
+		accMatch := opts.ExpectedAccountID == 0 || existing.AccountID == opts.ExpectedAccountID
+		verMatch := storedVer == opts.ExpectedVersionToken
+		if !genMatch || !accMatch || !verMatch {
+			return nil, ErrOutboundSessionConflict
+		}
+	}
+	if storedGen == math.MaxInt64 {
+		return nil, errors.New("outbound session generation overflow")
+	}
+
+	nextGen := storedGen + 1
+	nextSID := rotatedUUID
+	if !IsValidOutboundSessionID(nextSID) || nextSID == storedSID {
+		if IsValidOutboundSessionID(initialUUID) && initialUUID != storedSID {
+			nextSID = initialUUID
+		} else {
+			nextSID = generateRandomUUID()
+		}
+	}
+	if newVersionToken == storedVer {
+		newVersionToken = generateRandomUUID()
+	}
+	store[sessionKey] = &OutboundSessionBinding{
+		AccountID:        accountID,
+		SessionID:        nextSID,
+		Gen:              nextGen,
+		VersionToken:     newVersionToken,
+		PrevAccountID:    existing.AccountID,
+		PrevGen:          storedGen,
+		PrevVersionToken: storedVer,
+	}
+	return &OutboundSessionResolution{
+		SessionID:       nextSID,
+		Gen:             nextGen,
+		VersionToken:    newVersionToken,
+		AccountSwitched: true,
+	}, nil
+}
+
+// GetOutboundSessionBindingInMemory 从内存 map 读取绑定副本（与 Redis 观察 Lua 脚本语义等价）：
+// 若命中合法但缺少 version_token 的旧版记录，就地原子补齐 gen 与 version_token 并保持原 session_id 不变。
+func GetOutboundSessionBindingInMemory(mu *sync.Mutex, store map[string]*OutboundSessionBinding, sessionKey string) *OutboundSessionBinding {
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	b := store[sessionKey]
+	if b == nil {
+		return nil
+	}
+	gen := b.Gen
+	if gen == 0 {
+		gen = 1
+	}
+	if b.AccountID <= 0 || gen <= 0 || !IsValidOutboundSessionID(b.SessionID) ||
+		(b.VersionToken != "" && !IsValidOutboundVersionToken(b.VersionToken)) ||
+		(b.PrevVersionToken != "" && !IsValidOutboundVersionToken(b.PrevVersionToken)) ||
+		b.PrevAccountID < 0 || b.PrevGen < 0 {
+		return nil
+	}
+	if b.Gen == 0 {
+		b.Gen = gen
+	}
+	if b.VersionToken == "" {
+		b.VersionToken = generateRandomUUID()
+	}
+	clone := *b
+	return &clone
 }
 
 // fingerprintNXCache is an optional extension implemented by Redis IdentityCache
@@ -226,14 +1203,23 @@ const identityFlightTimeout = 10 * time.Second
 
 // IdentityService 管理OAuth账号的请求身份指纹
 type IdentityService struct {
-	cache         IdentityCache
-	deviceIDStore ClaudeDeviceIDStore
-	fpFlight      singleflight.Group
+	cache             IdentityCache
+	deviceIDStore     ClaudeDeviceIDStore
+	fpFlight          singleflight.Group
+	localSessionsMu   sync.Mutex
+	localSessions     map[string]*OutboundSessionBinding
+	localMessageOwner map[string]int64
+	localRespAnchors  map[string]string
 }
 
 // NewIdentityService 创建新的IdentityService
 func NewIdentityService(cache IdentityCache) *IdentityService {
-	return &IdentityService{cache: cache}
+	return &IdentityService{
+		cache:             cache,
+		localSessions:     make(map[string]*OutboundSessionBinding),
+		localMessageOwner: make(map[string]int64),
+		localRespAnchors:  make(map[string]string),
+	}
 }
 
 // SetDeviceIDStore injects the durable Postgres store for per-account Claude device_id.
@@ -593,6 +1579,10 @@ func (s *IdentityService) applyCachedFingerprintMutations(
 ) bool {
 	clientUA := strings.TrimSpace(headers.Get("User-Agent"))
 	uaAcceptable := isAcceptableFingerprintUserAgent(clientUA)
+	sanitizedClientUA := clientUA
+	if uaAcceptable {
+		sanitizedClientUA, _ = sanitizeClaudeCLIUserAgent(clientUA)
+	}
 
 	// 只在真正阻止了一次写入时记录，便于定位污染源，同时避免被毒化客户端的
 	// 高频重试刷屏（无重置头的 429 会落到 5 秒兜底冷却，重试相当密集）。
@@ -616,28 +1606,39 @@ func (s *IdentityService) applyCachedFingerprintMutations(
 		logger.LegacyPrintf("service.identity",
 			"Replaced malformed cached fingerprint for account %d: %q -> %q",
 			accountID, poisoned, cached.UserAgent)
-	} else if uaAcceptable && isClaudeCLIUserAgent(clientUA) && !isClaudeCLIUserAgent(cached.UserAgent) {
-		// 缓存里的身份不是 claude-cli（首次请求来自 curl / SDK 探针，形态合法所以
-		// 不会被上面的自愈逻辑拦下），而当前客户端是真 CLI：整体换成客户端的。
-		// 否则账号会永久用 curl/x.y 的 UA 和 SDK 默认 stainless 值出站。
-		mergeHeadersIntoFingerprint(cached, headers)
-		needWrite = true
-		logger.LegacyPrintf("service.identity",
-			"Replaced non-CLI cached fingerprint for account %d: %q -> %q", accountID, cached.UserAgent, clientUA)
 	} else {
-		// 客户端送来更新版本时的常规升级：merge 语义 — 仅更新请求中实际携带的字段，
-		// 保留缓存值，避免缺失的头被硬编码默认值覆盖（如新 CLI 版本 + 旧 SDK 默认值的不一致）
-		if uaAcceptable && isNewerVersion(clientUA, cached.UserAgent) {
+		// 存量自愈：清洗 Redis 中已被第三方 harness / agent-sdk 后缀毒化的 claude-cli UA
+		//（如 "claude-cli/2.1.334 (external, t3-code, agent-sdk/0.3.321)"），立即写回标准形态。
+		if sanitizedCached, healed := sanitizeClaudeCLIUserAgent(cached.UserAgent); healed {
+			poisoned := cached.UserAgent
+			cached.UserAgent = sanitizedCached
+			needWrite = true
+			logger.LegacyPrintf("service.identity",
+				"Sanitized poisoned cached fingerprint for account %d: %q -> %q",
+				accountID, poisoned, cached.UserAgent)
+		}
+
+		if uaAcceptable && isClaudeCLIUserAgent(sanitizedClientUA) && !isClaudeCLIUserAgent(cached.UserAgent) {
+			// 缓存里的身份不是 claude-cli（首次请求来自 curl / SDK 探针，形态合法所以
+			// 不会被上面的自愈逻辑拦下），而当前客户端是真 CLI：整体换成客户端的。
+			// 否则账号会永久用 curl/x.y 的 UA 和 SDK 默认 stainless 值出站。
+			oldUA := cached.UserAgent
 			mergeHeadersIntoFingerprint(cached, headers)
 			needWrite = true
-			logger.LegacyPrintf("service.identity", "Updated fingerprint for account %d: %s (merge update)", accountID, clientUA)
+			logger.LegacyPrintf("service.identity",
+				"Replaced non-CLI cached fingerprint for account %d: %q -> %q", accountID, oldUA, cached.UserAgent)
+		} else if uaAcceptable && isNewerVersion(sanitizedClientUA, cached.UserAgent) {
+			// 客户端送来更新版本时的常规升级：merge 语义 — 仅更新请求中实际携带的字段，
+			// 保留缓存值，避免缺失的头被硬编码默认值覆盖（如新 CLI 版本 + 旧 SDK 默认值的不一致）
+			mergeHeadersIntoFingerprint(cached, headers)
+			needWrite = true
+			logger.LegacyPrintf("service.identity", "Updated fingerprint for account %d: %s (merge update)", accountID, cached.UserAgent)
 		}
 	}
 
 	// 版本钉住（pin）：heal 与 healthy 两条缓存命中路径共同的后置条件，作用在
-	// 上面的客户端常规升级之后、把结果覆盖掉。账号绑定的版本是唯一事实来源：
-	// UA 版本段、X-Stainless-* 必须与 billing cc_version / beta 集合 / TLS 握手
-	// 同源，否则"UA 说 2.1.311、cc_version 说 2.1.26x"就是拼接痕迹。
+	// 上面的客户端常规升级之后。此处 cached.UserAgent 已经过形态清洗，因此 changed
+	// 仅在版本段被抬升（或非 claude-cli 被替换）时为 true，对应连带同步 stainless。
 	if pinnedUA, changed := pinUserAgentVersion(cached.UserAgent, profile.Version); changed {
 		logger.LegacyPrintf("service.identity",
 			"Pinned cached fingerprint claude-cli version for account %d: %s -> %s", accountID, cached.UserAgent, pinnedUA)
@@ -664,10 +1665,9 @@ func (s *IdentityService) createFingerprintFromHeaders(headers http.Header, prof
 	fp := &Fingerprint{}
 
 	// 获取User-Agent：只接受形态合法且版本合理的值，否则回退默认指纹。
-	// 首次创建同样是持久化写入，必须与升级路径共用同一套校验。
+	// 首次创建同样是持久化写入，必须清洗第三方 harness / agent-sdk 后缀后再钉住版本。
 	if ua := strings.TrimSpace(headers.Get("User-Agent")); isAcceptableFingerprintUserAgent(ua) {
-		// 形态保留客户端的（如 "(external, claude-desktop-3p, agent-sdk/0.3.100)"），
-		// 版本段钉到账号绑定版本，与后续请求的 pin 语义一致。
+		ua, _ = sanitizeClaudeCLIUserAgent(ua)
 		fp.UserAgent, _ = pinUserAgentVersion(ua, profile.Version)
 	} else {
 		fp.UserAgent = profile.UserAgent()
@@ -692,8 +1692,9 @@ func (s *IdentityService) createFingerprintFromHeaders(headers http.Header, prof
 // 与 createFingerprintFromHeaders 的区别：后者用于首次创建，缺失头回退到 defaultFingerprint；
 // 本函数用于升级更新，缺失头保留缓存值，避免将已知的真实值退化为硬编码默认值
 func mergeHeadersIntoFingerprint(fp *Fingerprint, headers http.Header) {
-	// User-Agent：版本升级的触发条件，一定存在
-	if ua := headers.Get("User-Agent"); ua != "" {
+	// User-Agent：版本升级的触发条件，写入前必须清洗第三方 harness / agent-sdk 后缀
+	if ua := strings.TrimSpace(headers.Get("User-Agent")); ua != "" {
+		ua, _ = sanitizeClaudeCLIUserAgent(ua)
 		fp.UserAgent = ua
 	}
 	// X-Stainless-* 头：仅在请求中实际携带时才更新，否则保留缓存值
@@ -727,9 +1728,10 @@ func (s *IdentityService) ApplyFingerprint(req *http.Request, fp *Fingerprint) {
 		return
 	}
 
-	// 设置user-agent
+	// 设置user-agent（纵深防御：即使调用方直接传入未清洗的 Fingerprint，也禁止透传第三方 harness 后缀）
 	if fp.UserAgent != "" {
-		setHeaderRaw(req.Header, "User-Agent", fp.UserAgent)
+		ua, _ := sanitizeClaudeCLIUserAgent(fp.UserAgent)
+		setHeaderRaw(req.Header, "User-Agent", ua)
 	}
 
 	// 设置x-stainless-*头（保持与 claude.DefaultHeaders() 一致的大小写）
@@ -820,89 +1822,344 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
 	return newBody, nil
 }
 
-// RewriteUserIDWithMasking 重写body中的metadata.user_id，支持会话ID伪装
-// 如果账号启用了会话ID伪装（session_id_masking_enabled），
-// 则在完成常规重写后，将 session 部分替换为固定的伪装ID（15分钟内保持不变）
-//
-// 重要：此函数使用 sjson.SetBytes 保留其他字段的原始字节，
-// 避免重新序列化导致 thinking 块等内容被修改。
-func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []byte, account *Account, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
-	if account == nil {
+// hashOutboundSessionKey 将逻辑客户端会话键规范化为固定长度的 64 位小写 hex 缓存键。
+func hashOutboundSessionKey(clientSessionKey string) string {
+	sum := sha256.Sum256([]byte("sub2api:claude-outbound-session:v1:" + clientSessionKey))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashOutboundMessageOwnerKey(apiKeyID int64, messageID string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("sub2api:claude-outbound-msg-owner:v1:ak:%d|msg:%s", apiKeyID, strings.TrimSpace(messageID))))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashResponsesSessionAnchorKey(apiKeyID int64, responseID string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("sub2api:claude-responses-anchor:v1:ak:%d|resp:%s", apiKeyID, strings.TrimSpace(responseID))))
+	return hex.EncodeToString(sum[:])
+}
+
+// ObserveOutboundSession 在选路/开局阶段读取当前客户端会话的共享绑定（expectedAccountID / expectedGen）。
+func (s *IdentityService) ObserveOutboundSession(ctx context.Context, clientSessionKey string) (*OutboundSessionBinding, error) {
+	if s == nil {
+		return nil, nil
+	}
+	clientSessionKey = strings.TrimSpace(clientSessionKey)
+	if clientSessionKey == "" {
+		return nil, nil
+	}
+	cacheKey := hashOutboundSessionKey(clientSessionKey)
+	if s.cache == nil {
+		return GetOutboundSessionBindingInMemory(&s.localSessionsMu, s.localSessions, cacheKey), nil
+	}
+	return s.cache.GetOutboundSessionBinding(ctx, cacheKey)
+}
+
+// RecordOutboundMessageOwner 记录某 Anthropic OAuth 上游响应产出的 assistant msg_... 归属账号，
+// 供后续 messages / count_tokens / chat / responses 请求校验 previous_message_id 归属（R2-5）。
+func (s *IdentityService) RecordOutboundMessageOwner(ctx context.Context, apiKeyID int64, messageID string, accountID int64) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return
+	}
+	msgKey := hashOutboundMessageOwnerKey(apiKeyID, messageID)
+	if s.cache == nil {
+		s.localSessionsMu.Lock()
+		if s.localMessageOwner == nil {
+			s.localMessageOwner = make(map[string]int64)
+		}
+		s.localMessageOwner[msgKey] = accountID
+		s.localSessionsMu.Unlock()
+		return
+	}
+	if err := s.cache.SetOutboundMessageAccount(ctx, msgKey, accountID, outboundSessionBindingTTL); err != nil {
+		logger.LegacyPrintf("service.identity", "Warning: failed to record outbound message owner for account %d: %v", accountID, err)
+	}
+}
+
+// GetOutboundMessageOwner 查询 assistant msg_... 在当前 API Key 下的归属账号。
+func (s *IdentityService) GetOutboundMessageOwner(ctx context.Context, apiKeyID int64, messageID string) (int64, bool, error) {
+	if s == nil {
+		return 0, false, nil
+	}
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return 0, false, nil
+	}
+	msgKey := hashOutboundMessageOwnerKey(apiKeyID, messageID)
+	if s.cache == nil {
+		s.localSessionsMu.Lock()
+		defer s.localSessionsMu.Unlock()
+		accID, ok := s.localMessageOwner[msgKey]
+		return accID, ok, nil
+	}
+	return s.cache.GetOutboundMessageAccount(ctx, msgKey)
+}
+
+// RecordResponsesSessionAnchor 记录 Responses 响应 ID 到根会话键的映射（受 API Key 范围隔离，R2-6 / R3-6）。
+// 共享缓存写入失败时返回包裹 ErrOutboundSessionUnavailable 的错误，由调用方在暴露 response.id 前 fail-closed。
+func (s *IdentityService) RecordResponsesSessionAnchor(ctx context.Context, apiKeyID int64, responseID, rootSessionKey string) error {
+	if s == nil {
+		return nil
+	}
+	responseID = strings.TrimSpace(responseID)
+	rootSessionKey = strings.TrimSpace(rootSessionKey)
+	if responseID == "" || rootSessionKey == "" {
+		return nil
+	}
+	anchorKey := hashResponsesSessionAnchorKey(apiKeyID, responseID)
+	if s.cache == nil {
+		s.localSessionsMu.Lock()
+		if s.localRespAnchors == nil {
+			s.localRespAnchors = make(map[string]string)
+		}
+		s.localRespAnchors[anchorKey] = rootSessionKey
+		s.localSessionsMu.Unlock()
+		return nil
+	}
+	if err := s.cache.SetResponsesSessionAnchor(ctx, anchorKey, rootSessionKey, outboundSessionBindingTTL); err != nil {
+		logger.LegacyPrintf("service.identity", "Error: failed to record responses session anchor: %v", err)
+		return fmt.Errorf("%w: record responses session anchor: %w", ErrOutboundSessionUnavailable, err)
+	}
+	return nil
+}
+
+// LookupResponsesSessionAnchor 按当前 API Key 范围反查 previous_response_id 对应的根会话键（R2-6）。
+func (s *IdentityService) LookupResponsesSessionAnchor(ctx context.Context, apiKeyID int64, responseID string) (string, bool, error) {
+	if s == nil {
+		return "", false, nil
+	}
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" {
+		return "", false, nil
+	}
+	anchorKey := hashResponsesSessionAnchorKey(apiKeyID, responseID)
+	if s.cache == nil {
+		s.localSessionsMu.Lock()
+		defer s.localSessionsMu.Unlock()
+		rootKey, ok := s.localRespAnchors[anchorKey]
+		return rootKey, ok, nil
+	}
+	return s.cache.GetResponsesSessionAnchor(ctx, anchorKey)
+}
+
+// ResolveOutboundSessionID 按客户端会话边界原子解析并持久化当前账号对应的出站 session_id：
+//   - 同账号下不同客户端会话各自独立，绝不合流为同一个全局 UUID；
+//   - 冷启动及绑定过期重连一律生成全新随机 UUID v4（不依赖静态哈希作为主绑定值），
+//     从根源杜绝绑定过期回切 A 复活旧确定性 UUID；
+//   - 同客户端会话在同一账号上连续多轮仅 EXPIRE 续期，绝不覆写 JSON 绑定；
+//   - 只要发生账号切换（stored.account_id != currentAccountID，含 A->B 与 A->B->A）
+//     或显式 forceRotate=true，单条原子操作递增代次并写入全新随机 UUID v4；
+//   - Redis 共享存储发生真实故障时 fail-closed 返回 ErrOutboundSessionUnavailable，
+//     绝不静默退回旧确定性 UUID 或发出未落库漂移 UUID。
+func (s *IdentityService) ResolveOutboundSessionID(
+	ctx context.Context,
+	account *Account,
+	clientSessionKey string,
+	forceRotate bool,
+) (OutboundSessionResolution, error) {
+	return s.ResolveOutboundSessionIDWithOptions(ctx, account, clientSessionKey, OutboundSessionResolveOptions{
+		ForceRotate: forceRotate,
+	})
+}
+
+// ResolveOutboundSessionIDWithOptions 支持代次 CAS 校验（ExpectedAccountID / ExpectedGen）与冷启动起始代次（InitialGen）。
+func (s *IdentityService) ResolveOutboundSessionIDWithOptions(
+	ctx context.Context,
+	account *Account,
+	clientSessionKey string,
+	opts OutboundSessionResolveOptions,
+) (OutboundSessionResolution, error) {
+	initialGen := opts.InitialGen
+	if initialGen <= 0 {
+		initialGen = 1
+	}
+	if account == nil || account.ID <= 0 {
+		return OutboundSessionResolution{
+			SessionID:       generateRandomUUID(),
+			Gen:             initialGen,
+			VersionToken:    generateRandomUUID(),
+			AccountSwitched: opts.ForceRotate || initialGen > 1,
+		}, nil
+	}
+	clientSessionKey = strings.TrimSpace(clientSessionKey)
+	if clientSessionKey == "" {
+		// 无显式会话标识的匿名请求按请求隔离：每次分配一次性随机 UUID v4，不与其他无 SID 请求合流。
+		return OutboundSessionResolution{
+			SessionID:       generateRandomUUID(),
+			Gen:             initialGen,
+			VersionToken:    generateRandomUUID(),
+			AccountSwitched: opts.ForceRotate || initialGen > 1,
+		}, nil
+	}
+
+	initialUUID := generateRandomUUID()
+	rotatedUUID := generateRandomUUID()
+	if rotatedUUID == initialUUID {
+		rotatedUUID = generateRandomUUID()
+	}
+	cacheKey := hashOutboundSessionKey(clientSessionKey)
+
+	// 纯内存单测路径（未注入缓存实现）：使用进程内 mutex 维持与 Redis Lua 完全等价的原子绑定语义。
+	if s.cache == nil {
+		s.localSessionsMu.Lock()
+		if s.localSessions == nil {
+			s.localSessions = make(map[string]*OutboundSessionBinding)
+		}
+		res, err := ResolveAndBindOutboundSessionInMemory(nil, s.localSessions, cacheKey, account.ID, initialUUID, rotatedUUID, opts)
+		s.localSessionsMu.Unlock()
+		if err != nil {
+			return OutboundSessionResolution{}, err
+		}
+		return *res, nil
+	}
+
+	res, err := s.cache.ResolveAndBindOutboundSession(ctx, cacheKey, account.ID, initialUUID, rotatedUUID, opts, outboundSessionBindingTTL)
+	if err != nil {
+		if errors.Is(err, ErrOutboundSessionConflict) {
+			slog.Debug("outbound_session_cas_conflict",
+				"account_id", account.ID,
+				"expected_account_id", opts.ExpectedAccountID,
+				"expected_gen", opts.ExpectedGen,
+				"error", err,
+			)
+			return OutboundSessionResolution{}, err
+		}
+		logger.LegacyPrintf("service.identity", "Error: failed to atomically resolve outbound session binding for account %d: %v", account.ID, err)
+		return OutboundSessionResolution{}, fmt.Errorf("%w: %w", ErrOutboundSessionUnavailable, err)
+	}
+	if res == nil || !IsValidOutboundSessionID(res.SessionID) || !IsValidOutboundVersionToken(res.VersionToken) {
+		return OutboundSessionResolution{}, fmt.Errorf("%w: empty or invalid outbound session resolution", ErrOutboundSessionUnavailable)
+	}
+	if res.AccountSwitched {
+		slog.Debug("outbound_session_rotated_on_account_switch",
+			"account_id", account.ID,
+			"force_rotate", opts.ForceRotate,
+			"gen", res.Gen,
+			"new_session_id", res.SessionID,
+		)
+	}
+	return *res, nil
+}
+
+// RewriteUserIDWithSession 使用调用方已解析好的出站 sessionID 写入或补齐 body.metadata.user_id，
+// 无论入站 body 缺失 metadata、metadata 为 null/非对象、user_id 为空/null 或非标准格式，
+// 均统一写入标准 FormatMetadataUserID(cachedClientID, accountUUID, sessionID, version)，
+// 同时保持顶层字段顺序与 thinking 块字节不被破坏。
+func (s *IdentityService) RewriteUserIDWithSession(body []byte, accountUUID, cachedClientID, fingerprintUA, sessionID string) ([]byte, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if len(body) == 0 || cachedClientID == "" || sessionID == "" {
 		return body, nil
 	}
 	accountUUID = strings.TrimSpace(accountUUID)
 
-	// 先执行常规的 RewriteUserID 逻辑
-	newBody, err := s.RewriteUserID(body, account.ID, accountUUID, cachedClientID, fingerprintUA)
-	if err != nil {
-		return newBody, err
-	}
+	version := ExtractCLIVersion(fingerprintUA)
+	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, sessionID, version)
 
-	// 检查是否启用会话ID伪装
-	if !account.IsSessionIDMaskingEnabled() || s.cache == nil {
-		return newBody, nil
-	}
-
-	metadata := gjson.GetBytes(newBody, "metadata")
-	if !metadata.Exists() || metadata.Type == gjson.Null {
-		return newBody, nil
-	}
-	if !strings.HasPrefix(strings.TrimSpace(metadata.Raw), "{") {
+	metadata := gjson.GetBytes(body, "metadata")
+	if !metadata.Exists() || metadata.Type == gjson.Null || !strings.HasPrefix(strings.TrimSpace(metadata.Raw), "{") {
+		raw, err := marshalAnthropicMetadata(newUserID)
+		if err != nil {
+			return body, nil
+		}
+		newBody, err := sjson.SetRawBytes(body, "metadata", raw)
+		if err != nil {
+			return body, nil
+		}
 		return newBody, nil
 	}
 
 	userIDResult := metadata.Get("user_id")
-	if !userIDResult.Exists() || userIDResult.Type != gjson.String {
-		return newBody, nil
-	}
-	userID := userIDResult.String()
-	if userID == "" {
-		return newBody, nil
+	if userIDResult.Exists() && userIDResult.Type == gjson.String && userIDResult.String() == newUserID {
+		return body, nil
 	}
 
-	// 解析已重写的 user_id
-	uidParsed := ParseMetadataUserID(userID)
-	if uidParsed == nil {
-		return newBody, nil
-	}
-
-	// 获取或生成固定的伪装 session ID
-	maskedSessionID, err := s.cache.GetMaskedSessionID(ctx, account.ID)
+	newBody, err := sjson.SetBytes(body, "metadata.user_id", newUserID)
 	if err != nil {
-		logger.LegacyPrintf("service.identity", "Warning: failed to get masked session ID for account %d: %v", account.ID, err)
-		return newBody, nil
+		return body, nil
+	}
+	return newBody, nil
+}
+
+// RewriteUserIDWithMasking 重写 body 中的 metadata.user_id，并按客户端会话边界隔离出站 session_id：
+//   - 同一账号下不同客户端会话各自获得独立的出站 UUID，不再合流为单个账号级全局 UUID；
+//   - 同一客户端会话在同一账号上连续多轮稳定复用同一 UUID；
+//   - 一旦发生账号切换（跨请求 A->B / A->B->A 或同请求 failover），立即生成全新随机 UUID v4。
+//
+// 重要：此函数使用 sjson.SetBytes 保留其他字段的原始字节，
+// 避免重新序列化导致 thinking 块等内容被修改。
+func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []byte, account *Account, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
+	if account == nil || len(body) == 0 || cachedClientID == "" {
+		return body, nil
+	}
+	accountUUID = strings.TrimSpace(accountUUID)
+
+	metadata := gjson.GetBytes(body, "metadata")
+	if !metadata.Exists() || metadata.Type == gjson.Null {
+		return body, nil
+	}
+	if !strings.HasPrefix(strings.TrimSpace(metadata.Raw), "{") {
+		return body, nil
 	}
 
-	if maskedSessionID == "" {
-		// 首次或已过期，生成新的伪装 session ID
-		maskedSessionID = generateRandomUUID()
-		logger.LegacyPrintf("service.identity", "Generated new masked session ID for account %d: %s", account.ID, maskedSessionID)
+	userIDResult := metadata.Get("user_id")
+	if !userIDResult.Exists() || userIDResult.Type == gjson.Null {
+		return body, nil
+	}
+	var (
+		rawUserID string
+		parsed    *ParsedUserID
+	)
+	if userIDResult.Type == gjson.String {
+		rawUserID = userIDResult.String()
+		if strings.TrimSpace(rawUserID) == "" {
+			return body, nil
+		}
+		parsed = ParseMetadataUserID(rawUserID)
+	} else {
+		rawUserID = strings.TrimSpace(userIDResult.Raw)
+		if rawUserID == "" {
+			return body, nil
+		}
 	}
 
-	// 刷新 TTL（每次请求都刷新，保持 15 分钟有效期）
-	if err := s.cache.SetMaskedSessionID(ctx, account.ID, maskedSessionID); err != nil {
-		logger.LegacyPrintf("service.identity", "Warning: failed to set masked session ID for account %d: %v", account.ID, err)
+	var clientSessionKey string
+	if parsed != nil && strings.TrimSpace(parsed.SessionID) != "" {
+		clientSessionKey = "sess:" + strings.TrimSpace(parsed.SessionID)
+	} else {
+		clientSessionKey = "uid_raw:" + rawUserID
 	}
 
-	// 用 FormatMetadataUserID 重建（保持与 RewriteUserID 相同的格式与权威 device_id / account_uuid）
+	forceRotate := false
+	if prevAcc, ok := PrevAttemptedAccountIDFromContext(ctx); ok {
+		forceRotate = prevAcc != 0 && prevAcc != account.ID
+	} else if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
+		forceRotate = true
+	}
+	resolution, err := s.ResolveOutboundSessionID(ctx, account, clientSessionKey, forceRotate)
+	if err != nil {
+		return nil, err
+	}
+
 	version := ExtractCLIVersion(fingerprintUA)
-	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, maskedSessionID, version)
-
+	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, resolution.SessionID, version)
 	slog.Debug("session_id_masking_applied",
 		"account_id", account.ID,
-		"before", userID,
+		"account_switched", resolution.AccountSwitched,
+		"before", rawUserID,
 		"after", newUserID,
 	)
-
-	if newUserID == userID {
-		return newBody, nil
+	if userIDResult.Type == gjson.String && newUserID == rawUserID {
+		return body, nil
 	}
 
-	maskedBody, setErr := sjson.SetBytes(newBody, "metadata.user_id", newUserID)
+	newBody, setErr := sjson.SetBytes(body, "metadata.user_id", newUserID)
 	if setErr != nil {
-		return newBody, nil
+		return body, nil
 	}
-	return maskedBody, nil
+	return newBody, nil
 }
 
 // generateRandomUUID 生成随机 UUID v4 格式字符串

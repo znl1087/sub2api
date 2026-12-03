@@ -28,6 +28,7 @@ type RequestMetadata struct {
 	PrefetchedStickyGroupID    *int64
 	SingleAccountRetry         *bool
 	AccountSwitchCount         *int
+	PrevAttemptedAccountID     *int64
 }
 
 var (
@@ -147,6 +148,22 @@ func WithAccountSwitchCount(ctx context.Context, value int, bridgeOldKeys bool) 
 	}, func(base context.Context) context.Context {
 		return context.WithValue(base, ctxkey.AccountSwitchCount, value)
 	})
+}
+
+// WithPrevAttemptedAccountID 记录同请求 failover 循环中上一次实际发包的账号 ID，
+// 供服务层精确区分「真实换号（prev != current）」与「同号重试（prev == current）」。
+func WithPrevAttemptedAccountID(ctx context.Context, accountID int64) context.Context {
+	return updateRequestMetadata(ctx, false, func(md *RequestMetadata) {
+		v := accountID
+		md.PrevAttemptedAccountID = &v
+	}, nil)
+}
+
+func PrevAttemptedAccountIDFromContext(ctx context.Context) (int64, bool) {
+	if md := metadataFromContext(ctx); md != nil && md.PrevAttemptedAccountID != nil {
+		return *md.PrevAttemptedAccountID, true
+	}
+	return 0, false
 }
 
 func IsMaxTokensOneHaikuRequestFromContext(ctx context.Context) (bool, bool) {

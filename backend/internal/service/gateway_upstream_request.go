@@ -86,54 +86,116 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// OAuth账号：应用统一指纹和metadata重写（受设置开关控制）
-	var fingerprint *Fingerprint
+	var (
+		fingerprint    *Fingerprint
+		attemptSession *claudeOAuthAttemptSessionState
+	)
 	enableFP, enableMPT := true, false
 	if s.settingService != nil {
 		enableFP, enableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
+	injectionEnabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx)
+	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
+	var fpForDeviceID *Fingerprint
 	if account.IsOAuth() && s.identityService != nil {
-		// 1. 获取或创建指纹（包含随机生成的ClientID）
-		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, clientHeaders)
+		// 1. 获取或创建指纹（包含持久化 device_id 与清洗后的第一方 UA）。
+		//    mimicry 路径（含第三方 harness t3-code / orca 等）不得把第三方客户端头写入账号级指纹缓存。
+		fpHeaders := clientHeaders
+		if mimicClaudeCode {
+			fpHeaders = nil
+		}
+		if existing := claudeOAuthAttemptSessionFrom(c); existing != nil && existing.AccountID == account.ID && existing.OutboundSession != "" {
+			markClaudeOAuthBlockedAfterSessionResolve(c)
+		}
+		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, fpHeaders)
 		if err != nil {
 			logger.LegacyPrintf("service.gateway", "Warning: failed to get fingerprint for account %d: %v", account.ID, err)
 			// 失败时降级为透传原始headers
 		} else {
+			fpForDeviceID = fp
 			if enableFP {
 				fingerprint = fp
 			}
+		}
 
-			// 2. 重写metadata.user_id（统一账号级 device_id，支持 account_uuid 为空、非标准 user_id 归一化与会话ID伪装）
-			// 当 metadata 透传开启时跳过重写
-			if !enableMPT {
-				accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
-				deviceID := resolveAccountClaudeDeviceID(account, fp)
-				if deviceID != "" {
-					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, deviceID, fp.UserAgent); err == nil && len(newBody) > 0 {
-						body = newBody
-					}
-				}
+		// 2. 始终解析并跟踪当前账号尝试的出站会话绑定（即使 enable_metadata_passthrough=true 也要跟踪，
+		//    确保 Redis 故障 fail-closed、以及跨号切号时强制阻断旧 SID / previous_message_id 泄漏）。
+		var sessErr error
+		attemptSession, sessErr = s.resolveClaudeOAuthAttemptSessionWithFingerprint(ctx, c, account, fpForDeviceID, body, nil, isCountTokensRequestContext(c))
+		if sessErr != nil {
+			return nil, nil, sessErr
+		}
+	}
+
+	// 一致性铁律：同一次请求内建立单一版本事实来源，出站 User-Agent 头、请求体
+	// x-anthropic-billing-header 的 cc_version / cc_entrypoint、anthropic-beta 集合、TLS 握手
+	// 全部严格自洽，避免头/体/握手自相矛盾。
+	accountProfile := account.ClaudeVersionProfile()
+	effectiveProfile := accountProfile
+	outboundUA := ""
+	targetEntrypoint := ""
+	if tokenType == "oauth" {
+		effectiveProfile, outboundUA, targetEntrypoint = resolveClaudeOAuthEffectiveProfileAndUA(
+			account, mimicClaudeCode, fingerprint, clientHeaders, body,
+		)
+	}
+
+	// 写入/补齐 metadata.user_id（统一账号级 device_id、按客户端会话边界隔离、跨号切号自动重生随机 UUID v4）：
+	//   - 默认模式（!enableMPT）且存在有效 deviceID + OutboundSession 时，无论入站是否缺失 metadata / user_id 为空或 null / 非标准格式，均统一写入；
+	//   - 直通模式（enableMPT=true）在未发生切号且 gen<=1 时保留原始透传；一旦发生切号（或已在切号后代次 gen>1）强制写入轮换后的新 SID。
+	if account.IsOAuth() && s.identityService != nil && mustRewriteClaudeOAuthSessionMetadata(enableMPT, attemptSession) {
+		accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+		deviceID := resolveAccountClaudeDeviceID(account, fpForDeviceID)
+		metaUA := outboundUA
+		if metaUA == "" {
+			if fpForDeviceID != nil && fpForDeviceID.UserAgent != "" {
+				metaUA = fpForDeviceID.UserAgent
+			} else {
+				metaUA = effectiveProfile.UserAgent()
+			}
+		}
+		if deviceID != "" && attemptSession != nil && attemptSession.OutboundSession != "" {
+			if newBody, err := s.identityService.RewriteUserIDWithSession(body, accountUUID, deviceID, metaUA, attemptSession.OutboundSession); err == nil && len(newBody) > 0 {
+				body = newBody
 			}
 		}
 	}
 
-	// 一致性铁律：同一次请求内只取一次版本特征，出站 User-Agent 头、请求体
-	// x-anthropic-billing-header 的 cc_version、anthropic-beta 集合、TLS 握手
-	// 全部源自这一个 VersionProfile，避免头/体/握手版本自相矛盾（会被判非正版客户端）。
-	accountProfile := account.ClaudeVersionProfile()
-	mimicUserAgent := accountProfile.UserAgent()
-
-	// Mimicry may override the cached User-Agent later, even without a fingerprint.
-	if billingUA := effectiveBillingUserAgent(mimicUserAgent, tokenType, mimicClaudeCode, fingerprint); billingUA != "" {
-		body = syncBillingHeaderVersion(body, billingUA)
+	// 校验 diagnostics.previous_message_id 归属（R2-5）：
+	// 仅当明确验证该 msg_id 属于当前账号时才允许转发；归属其他账号、未知/缓存丢失或切号时一律清理，
+	// 防止跨请求跟随者（如切号后的 count_tokens / 并发 messages）把旧账号的 msg_... 泄漏给新账号。
+	if tokenType == "oauth" {
+		if prev := gjson.GetBytes(body, "diagnostics.previous_message_id"); prev.Exists() && prev.Type != gjson.Null {
+			if prev.Type != gjson.String || !s.isPreviousMessageIDAllowedForAccount(ctx, c, account, attemptSession, prev.String()) {
+				body = clearPreviousMessageIDInBody(body)
+			}
+		}
 	}
 
-	// system 里的身份句 / 主 prompt 也必须来自同一个 VersionProfile：
-	// 否则 UA 是 2.1.312、prompt 还是客户端自带的 2.1.323 原文，头体互相打脸。
-	// 只在注入开关打开时做：关掉注入表示尊重客户端原文，此时不再动 system。
-	if injectionEnabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx); injectionEnabled {
-		body = applyClaudeVersionSystemPrompt(body, accountProfile, modelID)
-		if _, tools := claudeVersionToolsFor(accountProfile, modelID); len(tools) > 0 {
-			body = applyClaudeVersionTools(body, tools)
+	if tokenType == "oauth" {
+		body = syncBillingHeaderVersionAndEntrypoint(body, outboundUA, targetEntrypoint)
+	}
+
+	// 解耦控制：
+	//   - 真 Claude Code OAuth 透传（tokenType == "oauth" && !mimicClaudeCode）自带与客户端真实
+	//     版本一致的 system 与 tools，严禁拿旧版 accountProfile 覆写；
+	//   - OAuth mimicry（tokenType == "oauth" && mimicClaudeCode）按 accountProfile 同步 system 与缺失 tools；
+	//   - 普通非直通 Anthropic API Key 转发（tokenType != "oauth"）保留基线的缺失 tools 回填行为。
+	if injectionEnabled {
+		if tokenType == "oauth" && mimicClaudeCode {
+			body = applyClaudeVersionSystemPromptForVersion(body, accountProfile, modelID, ExtractCLIVersion(outboundUA))
+			if !isAnthropicFableModel(modelID) || accountProfile.HasExplicitPromptVariant(modelID) {
+				if _, tools := claudeVersionToolsFor(accountProfile, modelID); len(tools) > 0 {
+					body = applyClaudeVersionTools(body, tools)
+				}
+			}
+		} else if tokenType != "oauth" {
+			body = applyClaudeVersionSystemPrompt(body, accountProfile, modelID)
+			if !isAnthropicFableModel(modelID) || accountProfile.HasExplicitPromptVariant(modelID) {
+				if _, tools := claudeVersionToolsFor(accountProfile, modelID); len(tools) > 0 {
+					body = applyClaudeVersionTools(body, tools)
+				}
+			}
 		}
 	}
 
@@ -148,10 +210,9 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	//      被 Anthropic 判 third-party）
 	//   4) NewRequest（body 至此最终敲定）
 	//   5) 透传白名单 / fingerprint / mimic header / 写入 finalBeta
-	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
 	effectiveDropSet := mergeDropSets(policyFilterSet)
 	finalBetaHeader, finalBetaShouldSet := s.computeFinalAnthropicBeta(
-		tokenType, mimicClaudeCode, modelID, clientHeaders, body, effectiveDropSet, accountProfile.BetasForModel(modelID),
+		tokenType, mimicClaudeCode, modelID, clientHeaders, body, effectiveDropSet, effectiveProfile.BetasForModel(modelID),
 	)
 
 	// 账号覆写了 anthropic-beta 时，覆写值即最终上游值（由下方 ApplyHeaderOverrides 写入）：
@@ -181,6 +242,12 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// base 取值同源，仅实际上游为 ollama.com 且映射后出站模型
 	// 为 DeepSeek 系时压到 cap，详见 helper 注释。
 	body = clampOllamaCloudAnthropicMessagesMaxTokens(account, baseURL, body)
+
+	// 在所有 body 改写（metadata/billing/tools/beta sanitize）最终敲定后重算或剥离残留 5 位 cch=，
+	// 避免把按旧字节计算的失效 cch 发给上游。
+	if tokenType == "oauth" {
+		body = recomputeFinalBillingCCH(body)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -216,6 +283,15 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// OAuth账号：应用缓存的指纹到请求头（覆盖白名单透传的头）
 	if fingerprint != nil {
 		s.identityService.ApplyFingerprint(req, fingerprint)
+		// 真第一方 Claude Code 透传路径：若客户端自带与其真实版本匹配的 X-Stainless-Package-Version /
+		// X-Stainless-Runtime-Version，不被 Redis 中其他客户端版本留下的 SDK 头覆盖。
+		if tokenType == "oauth" && !mimicClaudeCode && isFirstPartyClaudeCLIUserAgent(getHeaderRaw(clientHeaders, "User-Agent")) {
+			for _, key := range []string{"X-Stainless-Package-Version", "X-Stainless-Runtime-Version"} {
+				if v := strings.TrimSpace(getHeaderRaw(clientHeaders, key)); v != "" {
+					setHeaderRaw(req.Header, resolveWireCasing(key), v)
+				}
+			}
+		}
 	}
 
 	// 确保必要的headers存在（保持原始大小写）
@@ -237,6 +313,12 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		applyFirstPartyHeaders(&req.Header, firstPartyStateFrom(c), clientHeaders)
 	}
 
+	// OAuth 出站 User-Agent 强制与已同步的 billing cc_version / cc_entrypoint 保持严格一致：
+	// 既防止同账号缓存里的 sdk-cli UA 覆盖真实交互式 cli 请求，也防止第三方 harness 后缀透传。
+	if tokenType == "oauth" && outboundUA != "" {
+		setHeaderRaw(req.Header, "User-Agent", outboundUA)
+	}
+
 	// 写入最终 anthropic-beta header
 	// 注：透传分支白名单可能写入了客户端 anthropic-beta，无条件 Del 一次再按 finalBeta
 	// 决定是否 set，确保 dropSet 过滤后的结果一定覆盖客户端原始值。
@@ -246,12 +328,23 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// X-Claude-Code-Session-Id：真实 CLI 每条请求都带，且与 metadata.user_id 的
-	// session_id 相同。客户端没带时按 body 补齐，带了则用 body 的会话值覆盖，
-	// 避免头与体指向两个不同的会话。
+	// session_id 相同。客户端没带时按 body 补齐，带了则用重写后的会话值覆盖；
+	// 即使客户端仅带了 X-Claude-Code-Session-Id 而未带 metadata.user_id，也不得透传原始值。
+	sessionHeaderSet := false
 	if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
 		if parsed := ParseMetadataUserID(uid); parsed != nil {
 			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
+			sessionHeaderSet = true
 		}
+	}
+	if !sessionHeaderSet && tokenType == "oauth" && mustRewriteClaudeOAuthSessionMetadata(enableMPT, attemptSession) && attemptSession != nil && attemptSession.OutboundSession != "" {
+		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", attemptSession.OutboundSession)
+	}
+
+	// 头部 X-Claude-Code-Prev-Message-Id 归属校验（R2-5 / R3-5）：从入站 clientHeaders 显式校验，
+	// 仅允许经验证归属当前账号的 msg_id 在透明透传路径上以单个规范化头出站。
+	if tokenType == "oauth" {
+		s.applyValidatedPreviousMessageIDHeader(ctx, c, account, attemptSession, req, clientHeaders, mimicClaudeCode)
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。
@@ -260,22 +353,29 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
 
 	// === DEBUG: 打印上游转发请求（headers + body 摘要），与 CLIENT_ORIGINAL 对比 ===
-	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
+	// 注意：SUB2API_DEBUG_GATEWAY_BODY 为同步文件写入（可能阻塞在 FIFO/慢磁盘上）；
+	// 最终发包前代次 CAS 校验（R3-1）已移至紧邻 httpUpstream.Do / DoWithTLS 之前执行，
+	// 此处若确实写出调试快照则标记阻塞位，确保首次尝试在调试模式下也会在发包边界重验。
+	if s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
 		"url":                 req.URL.String(),
 		"token_type":          tokenType,
 		"mimic_claude_code":   strconv.FormatBool(mimicClaudeCode),
 		"fingerprint_applied": strconv.FormatBool(fingerprint != nil),
 		"enable_fp":           strconv.FormatBool(enableFP),
 		"enable_mpt":          strconv.FormatBool(enableMPT),
-	})
+	}) {
+		markClaudeOAuthBlockedAfterSessionResolve(c)
+	}
 
 	// Always capture a compact fingerprint line for later error diagnostics.
 	// We only print it when needed (or when the explicit debug flag is enabled).
 	if c != nil && tokenType == "oauth" {
 		c.Set(claudeMimicDebugInfoKey, newClaudeMimicDebugLine(req, body, account, tokenType, mimicClaudeCode))
+		markClaudeOAuthBlockedAfterSessionResolve(c)
 	}
 	if s.debugClaudeMimicEnabled() {
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)
+		markClaudeOAuthBlockedAfterSessionResolve(c)
 	}
 
 	return req, body, nil

@@ -99,6 +99,30 @@ type PromptVariant struct {
 	re *regexp.Regexp
 }
 
+// HasExplicitPromptVariant 报告该版本是否针对 modelID 配置了显式模型族变体（非兜底档）。
+// 用于避免 Fable 等缺少独立变体的模型误落回 4.5 代 default/prompt.txt 模板。
+func (p VersionProfile) HasExplicitPromptVariant(modelID string) bool {
+	modelID = strings.ToLower(strings.TrimSpace(modelID))
+	if modelID == "" {
+		return false
+	}
+	for _, v := range p.Variants {
+		if v.Family == "" {
+			continue
+		}
+		if v.re != nil {
+			if v.re.MatchString(modelID) {
+				return true
+			}
+			continue
+		}
+		if matched, err := regexp.MatchString(v.Family, modelID); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
 // PromptForModel 返回该版本对指定模型应发出的身份句、主 prompt 与 tools。
 //
 // 命中族规则用该族的档；都没命中用兜底档。prompt 为空表示该版本没有模板，

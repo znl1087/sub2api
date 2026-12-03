@@ -437,7 +437,7 @@ func StampFirstParty(body []byte, promptID string, subagent bool, fallbackTurn s
 		version = bareVersion
 	}
 	entrypoint, hasEntrypoint := takeField(&fields, entrypointField)
-	if !hasEntrypoint || entrypoint == "" {
+	if !hasEntrypoint || (entrypoint != "cli" && entrypoint != DefaultEntrypoint) {
 		entrypoint = DefaultEntrypoint
 	}
 	_, hadCCH := takeField(&fields, "cch")

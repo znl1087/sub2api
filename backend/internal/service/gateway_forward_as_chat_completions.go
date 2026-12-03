@@ -34,6 +34,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
 	startTime := time.Now()
+	resetClaudeOAuthAttemptState(c)
+	// 在任何 apicompat 协议转换剥离 metadata.user_id / conversation 之前冻结原始入站会话标识。
+	s.freezeRawOAuthSessionIdentityWithService(ctx, c, body, parsed, false)
 
 	// 1. Parse Chat Completions request
 	var ccReq apicompat.ChatCompletionsRequest
@@ -107,9 +110,15 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	isClaudeCode := false
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
+	// 先于会话 CAS 与重试循环解析 TLS 指纹 profile（仅依赖 account），确保最终 CAS 与 DoWithTLS 之间零锁等待（R3-1）。
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
+
 	if shouldMimicClaudeCode {
 		allowHistory := s.settingService == nil || s.settingService.IsClaudeResponsesMessageCacheEnabled(ctx)
-		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
+		anthropicBody, err = s.applyClaudeCodeOAuthMimicryToBodyWithErr(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// 7. Enforce cache_control block limit
@@ -132,13 +141,19 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	var forwardedBody []byte
 	var resp *http.Response
 	for retriedRotatedToken := false; ; {
+		if retriedRotatedToken {
+			invalidateClaudeOAuthAttemptSessionForRetry(c)
+		}
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
-		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		if revalErr := s.revalidateClaudeOAuthAttemptSessionBeforeDispatch(upstreamReq.Context(), c, account); revalErr != nil {
+			return nil, fmt.Errorf("revalidate upstream session: %w", revalErr)
+		}
+		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -303,6 +318,9 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		// message_start carries the initial response structure and cache usage
 		if event.Type == "message_start" && event.Message != nil {
 			finalResp = event.Message
+			if event.Message.ID != "" {
+				s.recordClaudeOAuthAssistantMessageOwnerFromContext(c, event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 
@@ -497,6 +515,9 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		}
 		// Also capture usage from message_start (carries cache fields)
 		if event.Type == "message_start" && event.Message != nil {
+			if event.Message.ID != "" {
+				s.recordClaudeOAuthAssistantMessageOwnerFromContext(c, event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 		if stream.clientDisconnected {

@@ -111,9 +111,33 @@ func (s *GatewayService) applyClaudeFirstPartyEnvelope(
 	if injectionEnabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx); !injectionEnabled {
 		opts.Identity = ""
 	}
-	if c != nil && c.Request != nil {
-		opts.PreviousMessageID = firstPartyPreviousMessageID(c.Request.Header)
-		opts.PromptID = strings.TrimSpace(c.GetHeader("X-Claude-Code-Prompt-Id"))
+	attemptSession := claudeOAuthAttemptSessionFrom(c)
+	switched := isClaudeOAuthAccountSwitched(ctx, c, attemptSession)
+	if switched {
+		opts.SuppressPreviousMessageID = true
+	} else {
+		// 校验 body 已有 diagnostics.previous_message_id、历史 assistant 消息 id 以及入站头
+		// X-Claude-Code-Prev-Message-Id 的账号归属（R2-5）：凡无法验证归属当前账号时一律抑制回填。
+		hdrPrev := ""
+		if c != nil && c.Request != nil {
+			hdrPrev = firstPartyPreviousMessageID(c.Request.Header)
+			opts.PromptID = strings.TrimSpace(c.GetHeader("X-Claude-Code-Prompt-Id"))
+		}
+		if existingPrev := gjson.GetBytes(body, "diagnostics.previous_message_id"); existingPrev.Exists() && existingPrev.Type != gjson.Null {
+			if existingPrev.Type != gjson.String || !s.isPreviousMessageIDAllowedForAccount(ctx, c, account, attemptSession, existingPrev.String()) {
+				opts.SuppressPreviousMessageID = true
+			}
+		} else if histPrev := firstparty.PreviousMessageID(body); histPrev != "" {
+			if !s.isPreviousMessageIDAllowedForAccount(ctx, c, account, attemptSession, histPrev) {
+				opts.SuppressPreviousMessageID = true
+			}
+		} else if hdrPrev != "" {
+			if s.isPreviousMessageIDAllowedForAccount(ctx, c, account, attemptSession, hdrPrev) {
+				opts.PreviousMessageID = hdrPrev
+			} else {
+				opts.SuppressPreviousMessageID = true
+			}
+		}
 	}
 	if account.IsBedrock() {
 		opts.Bedrock = true

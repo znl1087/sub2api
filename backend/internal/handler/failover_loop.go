@@ -123,13 +123,14 @@ func effectiveSameAccountRetryLimit(failoverErr *service.UpstreamFailoverError, 
 
 // FailoverState 跨循环迭代共享的 failover 状态
 type FailoverState struct {
-	SwitchCount           int
-	MaxSwitches           int
-	FailedAccountIDs      map[int64]struct{}
-	SameAccountRetryCount map[int64]int
-	LastFailoverErr       *service.UpstreamFailoverError
-	ForceCacheBilling     bool
-	hasBoundSession       bool
+	SwitchCount            int
+	MaxSwitches            int
+	FailedAccountIDs       map[int64]struct{}
+	SameAccountRetryCount  map[int64]int
+	LastFailoverErr        *service.UpstreamFailoverError
+	LastAttemptedAccountID int64
+	ForceCacheBilling      bool
+	hasBoundSession        bool
 
 	// profitVetoedAccountIDs 记录被分组利润门终检否决的账号，是 FailedAccountIDs
 	// 的子集。之所以单独维护：HandleSelectionExhausted 的 503 退避分支会清空
@@ -169,6 +170,15 @@ func (s *FailoverState) RecordProfitVeto(accountID int64) FailoverAction {
 		return FailoverExhausted
 	}
 	return FailoverContinue
+}
+
+// BeginAttempt 记录即将实际发包转发的账号 ID，并返回前一次实际发包的账号 ID（首次为 0）。
+// 仅当 prev != 0 && prev != current 时才构成同请求内的真实账号切换，避免同号重试或 503
+// 退避重选同号时将历史 SwitchCount 误判为换号。
+func (s *FailoverState) BeginAttempt(accountID int64) int64 {
+	prev := s.LastAttemptedAccountID
+	s.LastAttemptedAccountID = accountID
+	return prev
 }
 
 // ProfitVetoCount 返回本次请求累计的利润否决次数（供日志使用）。

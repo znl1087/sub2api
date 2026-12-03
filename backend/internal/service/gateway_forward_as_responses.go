@@ -36,6 +36,13 @@ func (s *GatewayService) ForwardAsResponses(
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
 	startTime := time.Now()
+	resetClaudeOAuthAttemptState(c)
+	// 在任何 apicompat 协议转换剥离 metadata.user_id / conversation / previous_response_id 之前冻结原始入站会话标识，
+	// 并反查 previous_response_id -> rootSessionKey（R2-6 / R3-6）。
+	rawIdent := s.freezeRawOAuthSessionIdentityWithService(ctx, c, body, parsed, true)
+	if account != nil && account.IsOAuth() && rawIdent != nil && rawIdent.AnchorLookupErr != nil {
+		return nil, fmt.Errorf("%w: responses session anchor lookup failed: %w", ErrOutboundSessionUnavailable, rawIdent.AnchorLookupErr)
+	}
 
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
 	if err != nil {
@@ -114,9 +121,15 @@ func (s *GatewayService) ForwardAsResponses(
 	isClaudeCode := false
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
+	// 先于会话 CAS 与重试循环解析 TLS 指纹 profile（仅依赖 account），确保最终 CAS 与 DoWithTLS 之间零锁等待（R3-1）。
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
+
 	if shouldMimicClaudeCode {
 		allowHistory := s.settingService == nil || s.settingService.IsClaudeResponsesMessageCacheEnabled(ctx)
-		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
+		anthropicBody, err = s.applyClaudeCodeOAuthMimicryToBodyWithErr(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Responses clients do not supply Anthropic conversation cache breakpoints.
@@ -146,13 +159,19 @@ func (s *GatewayService) ForwardAsResponses(
 	var forwardedBody []byte
 	var resp *http.Response
 	for retriedRotatedToken := false; ; {
+		if retriedRotatedToken {
+			invalidateClaudeOAuthAttemptSessionForRetry(c)
+		}
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
-		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		if revalErr := s.revalidateClaudeOAuthAttemptSessionBeforeDispatch(upstreamReq.Context(), c, account); revalErr != nil {
+			return nil, fmt.Errorf("revalidate upstream session: %w", revalErr)
+		}
+		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -519,6 +538,9 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		// message_start carries the initial response structure
 		if event.Type == "message_start" && event.Message != nil {
 			finalResp = event.Message
+			if event.Message.ID != "" {
+				s.recordClaudeOAuthAssistantMessageOwnerFromContext(c, event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 
@@ -590,6 +612,12 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	responsesResp.Model = originalModel // Use original model name
+	if responsesResp.ID != "" {
+		if err := s.recordClaudeOAuthResponsesAnchorFromContext(c, responsesResp.ID); err != nil {
+			writeResponsesError(c, http.StatusServiceUnavailable, "service_unavailable", "Session binding store unavailable, please retry")
+			return nil, err
+		}
+	}
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -681,7 +709,57 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	// processEvent handles a single parsed Anthropic SSE event.
+	anchoredResponseID := ""
+	var anchorWriteErr error
+	writeResponsesAnchorPersistenceFailure := func() {
+		const (
+			errType = "service_unavailable"
+			msg     = "Session binding store unavailable, please retry"
+		)
+		// 不暴露未持久化的 state.ResponseID，构造独立失败态事件（status="failed"）写出 response.failed 并中止流（R3-6）。
+		failState := &apicompat.AnthropicEventToResponsesState{
+			Model:          state.Model,
+			Created:        state.Created,
+			SequenceNumber: state.SequenceNumber,
+		}
+		evt := apicompat.ResponsesStreamEvent{
+			Type:           "response.failed",
+			SequenceNumber: failState.SequenceNumber,
+			Response: &apicompat.ResponsesResponse{
+				ID:        "resp_" + strings.ReplaceAll(generateRandomUUID(), "-", ""),
+				Object:    "response",
+				CreatedAt: failState.Created,
+				Model:     failState.Model,
+				Status:    "failed",
+				Output:    []apicompat.ResponsesOutput{},
+				Error:     &apicompat.ResponsesError{Code: errType, Message: msg},
+			},
+		}
+		state.SequenceNumber++
+		payload, err := json.Marshal(evt)
+		if err != nil {
+			return
+		}
+		payloads, _, err := clientToolRestorer.RestoreEvent(payload)
+		if err != nil {
+			return
+		}
+		var frames strings.Builder
+		for _, restored := range payloads {
+			fmt.Fprintf(&frames, "event: %s\ndata: %s\n\n", gjson.GetBytes(restored, "type").String(), restored)
+		}
+		MarkOpsStreamError(c, errType, msg, http.StatusServiceUnavailable)
+		MarkResponseCommitted(c)
+		if _, err := io.WriteString(c.Writer, frames.String()); err != nil {
+			return
+		}
+		c.Writer.Flush()
+	}
+
 	processEvent := func(event *apicompat.AnthropicStreamEvent) {
+		if anchorWriteErr != nil {
+			return
+		}
 		if firstChunk {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
@@ -694,6 +772,9 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 		// Also capture usage from message_start
 		if event.Type == "message_start" && event.Message != nil {
+			if event.Message.ID != "" {
+				s.recordClaudeOAuthAssistantMessageOwnerFromContext(c, event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 		if stream.clientDisconnected {
@@ -708,6 +789,15 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 		// Convert to Responses events
 		events := apicompat.AnthropicEventToResponsesEvents(event, state)
+		// 必须在首次写出携带 response.id 的 SSE 事件（如 response.created）之前完成锚点持久化（R3-6）；
+		// 持久化失败时不置位 anchoredResponseID、不转发该 response.created，直接写出 response.failed 并中止流。
+		if state.ResponseID != "" && state.ResponseID != anchoredResponseID {
+			if err := s.recordClaudeOAuthResponsesAnchorFromContext(c, state.ResponseID); err != nil {
+				anchorWriteErr = err
+				return
+			}
+			anchoredResponseID = state.ResponseID
+		}
 		for _, evt := range events {
 			payload, err := json.Marshal(evt)
 			if err != nil {
@@ -740,6 +830,10 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	finalizeStream := func() (*ForwardResult, error) {
+		if anchorWriteErr != nil {
+			writeResponsesAnchorPersistenceFailure()
+			return nil, anchorWriteErr
+		}
 		if failure := stream.failure(); failure != nil {
 			return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
@@ -747,6 +841,14 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 		if stream.clientDisconnected {
 			return resultWithUsage(), nil
+		}
+		if state.ResponseID != "" && state.ResponseID != anchoredResponseID {
+			if err := s.recordClaudeOAuthResponsesAnchorFromContext(c, state.ResponseID); err != nil {
+				anchorWriteErr = err
+				writeResponsesAnchorPersistenceFailure()
+				return nil, anchorWriteErr
+			}
+			anchoredResponseID = state.ResponseID
 		}
 		if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 {
 			for _, evt := range finalEvents {
@@ -807,13 +909,18 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				break
 			}
 			processEvent(&event)
+			if anchorWriteErr != nil {
+				break
+			}
 		}
-		if stream.upstreamErrType != "" {
+		if stream.upstreamErrType != "" || anchorWriteErr != nil {
 			break
 		}
 	}
 
-	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
+	if anchorWriteErr == nil {
+		flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
+	}
 	return finalizeStream()
 }
 

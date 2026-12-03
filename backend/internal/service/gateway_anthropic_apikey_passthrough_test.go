@@ -1035,12 +1035,9 @@ func TestGatewayService_AnthropicOAuthRealClaudeCodeHaiku_PreservesClientHeaders
 	require.Equal(t, "real-client-package", getHeaderRaw(upstream.lastReq.Header, "X-Stainless-Package-Version"))
 	require.Equal(t, clientBeta, getHeaderRaw(upstream.lastReq.Header, "anthropic-beta"))
 	require.Empty(t, getHeaderRaw(upstream.lastReq.Header, "x-client-request-id"), "真实 CC 不应被强制写入 mimic request id")
-	// 单块 system（没有 billing 块）没有身份句位置，只能把最长块换成账号版本的主 prompt；
-	// 客户端原 system 的 cache_control 必须保留在原块上。
-	// 期望值走 PromptForModel，避免特征库新增模型族后这里的假设过期。
-	_, wantPrompt, _ := account.ClaudeVersionProfile().PromptForModel("claude-haiku-4-5-20251001")
-	require.NotEmpty(t, wantPrompt)
-	require.Equal(t, wantPrompt, gjson.GetBytes(upstream.lastBody, "system.0.text").String())
+	// 真 Claude Code 透传路径（!mimicClaudeCode）严禁拿账号的 accountProfile 覆写客户端自带的 system：
+	// 既保留 prompt cache 前缀，又避免旧版 profile 制造跨版本/身份矛盾。
+	require.Equal(t, "You are an agent working with the user. Client-owned Claude Code system.", gjson.GetBytes(upstream.lastBody, "system.0.text").String())
 	require.Equal(t, "ephemeral", gjson.GetBytes(upstream.lastBody, "system.0.cache_control.type").String())
 	require.Equal(t, gjson.GetBytes(body, "messages").Raw, gjson.GetBytes(upstream.lastBody, "messages").Raw)
 	require.Equal(t, metadataUserID, gjson.GetBytes(upstream.lastBody, "metadata.user_id").String())

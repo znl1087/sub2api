@@ -21,10 +21,10 @@ func TestFloorClaudeCLIUserAgentVersion(t *testing.T) {
 	}{
 		// 线上故障形态：历史版本低于 CLICurrentVersion，就地抬到下限。
 		{"old_version_upgraded", "claude-cli/2.1.220 (external, cli)", floorUA + " (external, cli)", true},
-		// 只替换版本号段，括号内的真实客户端形态原样保留。
+		// 第三方 harness / agent-sdk 后缀在抬升版本的同时被归一化为标准 (external, sdk-cli)。
 		{"old_version_with_desktop_3p_suffix",
 			"claude-cli/2.1.100 (external, claude-desktop-3p, agent-sdk/0.3.100)",
-			floorUA + " (external, claude-desktop-3p, agent-sdk/0.3.100)", true},
+			floorUA + " (external, sdk-cli)", true},
 		// 等于下限：不得改动。
 		{"equal_to_floor", floorUA + " (external, cli)", floorUA + " (external, cli)", false},
 		// 高于下限：只升不降，不得把客户端上报的更新版本压回去。
@@ -132,7 +132,8 @@ func TestGetOrCreateFingerprintFloorWinsOverStaleClientUpgrade(t *testing.T) {
 	require.Equal(t, 1, cache.setCalls)
 }
 
-// 首次创建路径同样受下限约束：合法但过旧的 claude-cli UA 落库时必须抬到 CLICurrentVersion。
+// 首次创建路径同样受下限与白名单清洗约束：过旧且含第三方后缀的 claude-cli UA
+// 落库时必须抬到 CLICurrentVersion 并归一化为标准 (external, sdk-cli)。
 func TestCreateFingerprintFromHeadersFloorsOldClientUserAgent(t *testing.T) {
 	cache := &stubIdentityCache{}
 	svc := NewIdentityService(cache)
@@ -143,6 +144,6 @@ func TestCreateFingerprintFromHeadersFloorsOldClientUserAgent(t *testing.T) {
 	)
 
 	require.NoError(t, err)
-	require.Equal(t, "claude-cli/"+claude.CLICurrentVersion+" (external, claude-desktop-3p)", fp.UserAgent)
+	require.Equal(t, "claude-cli/"+claude.CLICurrentVersion+" (external, sdk-cli)", fp.UserAgent)
 	require.Equal(t, 1, cache.setCalls)
 }
