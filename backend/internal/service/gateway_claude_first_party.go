@@ -112,8 +112,13 @@ func (s *GatewayService) applyClaudeFirstPartyEnvelope(
 		opts.Identity = ""
 	}
 	if c != nil && c.Request != nil {
-		opts.PreviousMessageID = firstPartyPreviousMessageID(c.Request.Header)
-		opts.PromptID = strings.TrimSpace(c.GetHeader("X-Claude-Code-Prompt-Id"))
+		switched := isClaudeOAuthAccountSwitched(ctx, c, nil)
+		if !switched {
+			opts.PreviousMessageID = firstPartyPreviousMessageID(c.Request.Header)
+		}
+		if sw, ok := AccountSwitchCountFromContext(ctx); !ok || sw <= 0 {
+			opts.PromptID = strings.TrimSpace(c.GetHeader("X-Claude-Code-Prompt-Id"))
+		}
 	}
 	if account.IsBedrock() {
 		opts.Bedrock = true

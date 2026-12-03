@@ -13,9 +13,10 @@ import (
 )
 
 type stubIdentityCache struct {
-	fingerprint *Fingerprint
-	setCalls    int
-	lastSet     *Fingerprint
+	fingerprint     *Fingerprint
+	setCalls        int
+	lastSet         *Fingerprint
+	sessionBindings map[string]*OutboundSessionBinding
 }
 
 func (s *stubIdentityCache) GetFingerprint(_ context.Context, _ int64) (*Fingerprint, error) {
@@ -39,6 +40,27 @@ func (s *stubIdentityCache) GetMaskedSessionID(_ context.Context, _ int64) (stri
 }
 
 func (s *stubIdentityCache) SetMaskedSessionID(_ context.Context, _ int64, _ string) error {
+	return nil
+}
+
+func (s *stubIdentityCache) GetOutboundSessionBinding(_ context.Context, sessionKey string) (*OutboundSessionBinding, error) {
+	if s.sessionBindings == nil {
+		return nil, nil
+	}
+	b, ok := s.sessionBindings[sessionKey]
+	if !ok || b == nil {
+		return nil, nil
+	}
+	clone := *b
+	return &clone, nil
+}
+
+func (s *stubIdentityCache) SetOutboundSessionBinding(_ context.Context, sessionKey string, binding *OutboundSessionBinding, _ time.Duration) error {
+	if s.sessionBindings == nil {
+		s.sessionBindings = make(map[string]*OutboundSessionBinding)
+	}
+	clone := *binding
+	s.sessionBindings[sessionKey] = &clone
 	return nil
 }
 

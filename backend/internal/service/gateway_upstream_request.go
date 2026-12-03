@@ -86,54 +86,70 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// OAuth账号：应用统一指纹和metadata重写（受设置开关控制）
-	var fingerprint *Fingerprint
+	var (
+		fingerprint    *Fingerprint
+		attemptSession *claudeOAuthAttemptSessionState
+	)
 	enableFP, enableMPT := true, false
 	if s.settingService != nil {
 		enableFP, enableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
 	if account.IsOAuth() && s.identityService != nil {
-		// 1. 获取或创建指纹（包含随机生成的ClientID）
+		// 1. 获取或创建指纹（包含持久化 device_id 与清洗后的第一方 UA）
 		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, clientHeaders)
 		if err != nil {
 			logger.LegacyPrintf("service.gateway", "Warning: failed to get fingerprint for account %d: %v", account.ID, err)
 			// 失败时降级为透传原始headers
-		} else {
-			if enableFP {
-				fingerprint = fp
-			}
+		} else if enableFP {
+			fingerprint = fp
+		}
 
-			// 2. 重写metadata.user_id（统一账号级 device_id，支持 account_uuid 为空、非标准 user_id 归一化与会话ID伪装）
-			// 当 metadata 透传开启时跳过重写
-			if !enableMPT {
-				accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
-				deviceID := resolveAccountClaudeDeviceID(account, fp)
-				if deviceID != "" {
-					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, deviceID, fp.UserAgent); err == nil && len(newBody) > 0 {
-						body = newBody
-					}
+		// 2. 重写 metadata.user_id（统一账号级 device_id、按客户端会话边界隔离、跨号切号自动重生随机 UUID v4）
+		// 当 metadata 透传开启时跳过重写
+		if !enableMPT {
+			attemptSession = s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, nil)
+			accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+			deviceID := resolveAccountClaudeDeviceID(account, fp)
+			fpUA := ""
+			if fp != nil {
+				fpUA = fp.UserAgent
+			} else {
+				fpUA = account.ClaudeVersionProfile().UserAgent()
+			}
+			if deviceID != "" && attemptSession != nil && attemptSession.OutboundSession != "" {
+				if newBody, err := s.identityService.RewriteUserIDWithSession(body, accountUUID, deviceID, fpUA, attemptSession.OutboundSession); err == nil && len(newBody) > 0 {
+					body = newBody
 				}
 			}
 		}
 	}
 
 	// 一致性铁律：同一次请求内只取一次版本特征，出站 User-Agent 头、请求体
-	// x-anthropic-billing-header 的 cc_version、anthropic-beta 集合、TLS 握手
-	// 全部源自这一个 VersionProfile，避免头/体/握手版本自相矛盾（会被判非正版客户端）。
+	// x-anthropic-billing-header 的 cc_version / cc_entrypoint、anthropic-beta 集合、TLS 握手
+	// 全部严格自洽，避免头/体/握手自相矛盾。
 	accountProfile := account.ClaudeVersionProfile()
 	mimicUserAgent := accountProfile.UserAgent()
 
-	// Mimicry may override the cached User-Agent later, even without a fingerprint.
-	if billingUA := effectiveBillingUserAgent(mimicUserAgent, tokenType, mimicClaudeCode, fingerprint); billingUA != "" {
-		body = syncBillingHeaderVersion(body, billingUA)
+	outboundUA := ""
+	if tokenType == "oauth" {
+		var targetEntrypoint string
+		outboundUA, targetEntrypoint = resolveClaudeOAuthOutboundUAAndEntrypoint(
+			mimicUserAgent, mimicClaudeCode, fingerprint, clientHeaders, body,
+		)
+		body = syncBillingHeaderVersionAndEntrypoint(body, outboundUA, targetEntrypoint)
 	}
 
-	// system 里的身份句 / 主 prompt 也必须来自同一个 VersionProfile：
-	// 否则 UA 是 2.1.312、prompt 还是客户端自带的 2.1.323 原文，头体互相打脸。
-	// 只在注入开关打开时做：关掉注入表示尊重客户端原文，此时不再动 system。
-	if injectionEnabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx); injectionEnabled {
-		body = applyClaudeVersionSystemPrompt(body, accountProfile, modelID)
-		if _, tools := claudeVersionToolsFor(accountProfile, modelID); len(tools) > 0 {
-			body = applyClaudeVersionTools(body, tools)
+	// 仅在 OAuth mimicry 路径下按 accountProfile 对齐 system 身份句、主 prompt 与缺失 tools；
+	// 真 Claude Code 透传路径（!mimicClaudeCode）自带与客户端真实版本一致的 system 与 tools，
+	// 严禁拿旧版 accountProfile 覆写（既破坏 prompt cache 前缀又制造跨版本/身份矛盾）。
+	if tokenType == "oauth" && mimicClaudeCode {
+		if injectionEnabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx); injectionEnabled {
+			body = applyClaudeVersionSystemPromptForVersion(body, accountProfile, modelID, ExtractCLIVersion(outboundUA))
+			if !isAnthropicFableModel(modelID) || accountProfile.HasExplicitPromptVariant(modelID) {
+				if _, tools := claudeVersionToolsFor(accountProfile, modelID); len(tools) > 0 {
+					body = applyClaudeVersionTools(body, tools)
+				}
+			}
 		}
 	}
 
@@ -237,6 +253,12 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		applyFirstPartyHeaders(&req.Header, firstPartyStateFrom(c), clientHeaders)
 	}
 
+	// OAuth 出站 User-Agent 强制与已同步的 billing cc_version / cc_entrypoint 保持严格一致：
+	// 既防止同账号缓存里的 sdk-cli UA 覆盖真实交互式 cli 请求，也防止第三方 harness 后缀透传。
+	if tokenType == "oauth" && outboundUA != "" {
+		setHeaderRaw(req.Header, "User-Agent", outboundUA)
+	}
+
 	// 写入最终 anthropic-beta header
 	// 注：透传分支白名单可能写入了客户端 anthropic-beta，无条件 Del 一次再按 finalBeta
 	// 决定是否 set，确保 dropSet 过滤后的结果一定覆盖客户端原始值。
@@ -246,12 +268,25 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// X-Claude-Code-Session-Id：真实 CLI 每条请求都带，且与 metadata.user_id 的
-	// session_id 相同。客户端没带时按 body 补齐，带了则用 body 的会话值覆盖，
-	// 避免头与体指向两个不同的会话。
+	// session_id 相同。客户端没带时按 body 补齐，带了则用重写后的会话值覆盖；
+	// 即使客户端仅带了 X-Claude-Code-Session-Id 而未带 metadata.user_id，也不得透传原始值。
+	sessionHeaderSet := false
 	if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
 		if parsed := ParseMetadataUserID(uid); parsed != nil {
 			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
+			sessionHeaderSet = true
 		}
+	}
+	if !sessionHeaderSet && tokenType == "oauth" && !enableMPT && attemptSession != nil && attemptSession.OutboundSession != "" {
+		if getHeaderRaw(req.Header, "X-Claude-Code-Session-Id") != "" || ClaudeCodeSessionIDFromHeader(c) != "" {
+			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", attemptSession.OutboundSession)
+		}
+	}
+
+	// 跨号切换附带头部卫生：清除客户端透传的 X-Claude-Code-Prev-Message-Id，
+	// 防止把旧账号返回的 msg_... 带给新账号。
+	if tokenType == "oauth" && isClaudeOAuthAccountSwitched(ctx, c, attemptSession) {
+		deleteHeaderAllForms(req.Header, "X-Claude-Code-Prev-Message-Id")
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。

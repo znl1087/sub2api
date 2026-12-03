@@ -24,8 +24,11 @@ type hardeningIdentityCache struct {
 	mu              sync.Mutex
 	fingerprints    map[int64]*Fingerprint
 	maskedSessions  map[int64]string
+	sessionBindings map[string]*OutboundSessionBinding
 	getErr          error
 	setErr          error
+	sessionGetErr   error
+	sessionSetErr   error
 	setCalls        int
 	setNXCalls      int
 	forceSetNXFalse bool
@@ -33,8 +36,9 @@ type hardeningIdentityCache struct {
 
 func newHardeningIdentityCache() *hardeningIdentityCache {
 	return &hardeningIdentityCache{
-		fingerprints:   make(map[int64]*Fingerprint),
-		maskedSessions: make(map[int64]string),
+		fingerprints:    make(map[int64]*Fingerprint),
+		maskedSessions:  make(map[int64]string),
+		sessionBindings: make(map[string]*OutboundSessionBinding),
 	}
 }
 
@@ -77,8 +81,47 @@ func (c *hardeningIdentityCache) SetMaskedSessionID(_ context.Context, accountID
 	return nil
 }
 
+func (c *hardeningIdentityCache) GetOutboundSessionBinding(_ context.Context, sessionKey string) (*OutboundSessionBinding, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionGetErr != nil {
+		return nil, c.sessionGetErr
+	}
+	b, ok := c.sessionBindings[sessionKey]
+	if !ok || b == nil {
+		return nil, nil
+	}
+	clone := *b
+	return &clone, nil
+}
+
+func (c *hardeningIdentityCache) SetOutboundSessionBinding(_ context.Context, sessionKey string, binding *OutboundSessionBinding, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionSetErr != nil {
+		return c.sessionSetErr
+	}
+	clone := *binding
+	c.sessionBindings[sessionKey] = &clone
+	return nil
+}
+
 type hardeningIdentityNXCache struct {
 	*hardeningIdentityCache
+}
+
+func (c *hardeningIdentityNXCache) SetOutboundSessionBindingNX(_ context.Context, sessionKey string, binding *OutboundSessionBinding, _ time.Duration) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionSetErr != nil {
+		return false, c.sessionSetErr
+	}
+	if existing, ok := c.sessionBindings[sessionKey]; ok && existing != nil {
+		return false, nil
+	}
+	clone := *binding
+	c.sessionBindings[sessionKey] = &clone
+	return true, nil
 }
 
 func (c *hardeningIdentityNXCache) SetFingerprintNX(_ context.Context, accountID int64, fp *Fingerprint) (bool, error) {
@@ -259,8 +302,6 @@ func withGatewayForwardingSettings(t *testing.T, enableFP, enableMPT bool) *Sett
 
 func TestRewriteUserID_EmptyAccountUUID_UnifiesDeviceIDAndMasksSession(t *testing.T) {
 	cache := newHardeningIdentityCache()
-	maskedSess := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	cache.maskedSessions[101] = maskedSess
 	svc := NewIdentityService(cache)
 
 	accountDeviceID := strings.Repeat("1a", 32)
@@ -291,7 +332,10 @@ func TestRewriteUserID_EmptyAccountUUID_UnifiesDeviceIDAndMasksSession(t *testin
 	require.NotEqual(t, clientSessionID, parsed.SessionID)
 	require.Equal(t, generateUUIDFromSeed("101::"+clientSessionID), parsed.SessionID)
 
-	// With masking enabled: session_id replaced by 15-min masked session ID even when account_uuid is empty.
+	// With masking enabled: session_id is replaced with a per-session random UUID v4
+	// (distinct from raw client session_id and stable on repeat turns) even when account_uuid is empty.
+	cacheMasked := newHardeningIdentityCache()
+	svcMasked := NewIdentityService(cacheMasked)
 	accountWithMask := &Account{
 		ID:       101,
 		Platform: PlatformAnthropic,
@@ -300,7 +344,9 @@ func TestRewriteUserID_EmptyAccountUUID_UnifiesDeviceIDAndMasksSession(t *testin
 			"session_id_masking_enabled": true,
 		},
 	}
-	masked, err := svc.RewriteUserIDWithMasking(context.Background(), body, accountWithMask, "", accountDeviceID, "claude-cli/2.1.120 (external, cli)")
+	masked, err := svcMasked.RewriteUserIDWithMasking(context.Background(), body, accountWithMask, "", accountDeviceID, "claude-cli/2.1.120 (external, cli)")
+	require.NoError(t, err)
+	masked2, err := svcMasked.RewriteUserIDWithMasking(context.Background(), body, accountWithMask, "", accountDeviceID, "claude-cli/2.1.120 (external, cli)")
 	require.NoError(t, err)
 
 	gotMaskedUID := gjson.GetBytes(masked, "metadata.user_id").String()
@@ -308,13 +354,13 @@ func TestRewriteUserID_EmptyAccountUUID_UnifiesDeviceIDAndMasksSession(t *testin
 	require.NotNil(t, parsedMasked)
 	require.Equal(t, accountDeviceID, parsedMasked.DeviceID)
 	require.Equal(t, "", parsedMasked.AccountUUID)
-	require.Equal(t, maskedSess, parsedMasked.SessionID)
+	require.NotEqual(t, clientSessionID, parsedMasked.SessionID)
+	require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`, parsedMasked.SessionID)
+	require.Equal(t, gotMaskedUID, gjson.GetBytes(masked2, "metadata.user_id").String(), "same session on same account must stay stable")
 }
 
 func TestBuildUpstreamRequest_EmptyAccountUUID_RewritesDeviceIDAndMasksSession(t *testing.T) {
 	cache := newHardeningIdentityCache()
-	maskedSess := "22222222-3333-4444-8555-666666666666"
-	cache.maskedSessions[202] = maskedSess
 	accountDeviceID := strings.Repeat("2b", 32)
 	idSvc := NewIdentityService(cache)
 
@@ -334,7 +380,8 @@ func TestBuildUpstreamRequest_EmptyAccountUUID_RewritesDeviceIDAndMasksSession(t
 		settingService:  withGatewayForwardingSettings(t, true, false),
 	}
 
-	clientUID := FormatMetadataUserID(strings.Repeat("cc", 32), "client-leaked-uuid", "77777777-8888-4999-8aaa-bbbbbbbbbbbb", "2.1.120")
+	clientSessionID := "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+	clientUID := FormatMetadataUserID(strings.Repeat("cc", 32), "client-leaked-uuid", clientSessionID, "2.1.120")
 	body := []byte(`{"model":"claude-sonnet-4-6","max_tokens":1024,"metadata":{"user_id":` + strconvQuote(clientUID) + `},"messages":[{"role":"user","content":"hi"}]}`)
 	c, _ := newHardeningGinContext(t, http.Header{"User-Agent": []string{"claude-cli/2.1.120 (external, cli)"}})
 
@@ -345,14 +392,13 @@ func TestBuildUpstreamRequest_EmptyAccountUUID_RewritesDeviceIDAndMasksSession(t
 	require.NotNil(t, parsed)
 	require.Equal(t, accountDeviceID, parsed.DeviceID)
 	require.Equal(t, "", parsed.AccountUUID)
-	require.Equal(t, maskedSess, parsed.SessionID)
-	require.Equal(t, maskedSess, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
+	require.NotEqual(t, clientSessionID, parsed.SessionID)
+	require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`, parsed.SessionID)
+	require.Equal(t, parsed.SessionID, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
 }
 
 func TestBuildCountTokensRequest_EmptyAccountUUID_RewritesDeviceIDAndMasksSession(t *testing.T) {
 	cache := newHardeningIdentityCache()
-	maskedSess := "33333333-4444-4555-8666-777777777777"
-	cache.maskedSessions[203] = maskedSess
 	accountDeviceID := strings.Repeat("3c", 32)
 	idSvc := NewIdentityService(cache)
 
@@ -372,7 +418,8 @@ func TestBuildCountTokensRequest_EmptyAccountUUID_RewritesDeviceIDAndMasksSessio
 		settingService:  withGatewayForwardingSettings(t, true, false),
 	}
 
-	clientUID := FormatMetadataUserID(strings.Repeat("dd", 32), "client-leaked-uuid", "88888888-9999-4aaa-8bbb-cccccccccccc", "2.1.120")
+	clientSessionID := "88888888-9999-4aaa-8bbb-cccccccccccc"
+	clientUID := FormatMetadataUserID(strings.Repeat("dd", 32), "client-leaked-uuid", clientSessionID, "2.1.120")
 	body := []byte(`{"model":"claude-sonnet-4-6","metadata":{"user_id":` + strconvQuote(clientUID) + `},"messages":[{"role":"user","content":"hi"}]}`)
 	c, _ := newHardeningGinContext(t, http.Header{"User-Agent": []string{"claude-cli/2.1.120 (external, cli)"}})
 
@@ -383,8 +430,9 @@ func TestBuildCountTokensRequest_EmptyAccountUUID_RewritesDeviceIDAndMasksSessio
 	require.NotNil(t, parsed)
 	require.Equal(t, accountDeviceID, parsed.DeviceID)
 	require.Equal(t, "", parsed.AccountUUID)
-	require.Equal(t, maskedSess, parsed.SessionID)
-	require.Equal(t, maskedSess, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
+	require.NotEqual(t, clientSessionID, parsed.SessionID)
+	require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`, parsed.SessionID)
+	require.Equal(t, parsed.SessionID, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
 }
 
 // ============ P0 #2: DB persistence + zero-drift Redis backfill + Redis fault tolerance ============
@@ -545,8 +593,6 @@ func TestIdentityService_DBWriteFailureOnCacheMiss_DeterministicNoCachePoison(t 
 
 func TestRewriteUserID_NonStandardUserID_NormalizedAndMasked(t *testing.T) {
 	cache := newHardeningIdentityCache()
-	maskedSess := "44444444-5555-4666-8777-888888888888"
-	cache.maskedSessions[401] = maskedSess
 	svc := NewIdentityService(cache)
 
 	deviceID := strings.Repeat("7a", 32)
@@ -576,15 +622,18 @@ func TestRewriteUserID_NonStandardUserID_NormalizedAndMasked(t *testing.T) {
 			require.Equal(t, accountUUID, parsed.AccountUUID)
 			require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`, parsed.SessionID)
 
-			// Masking also applies after normalizing non-standard user_id.
+			// Masking also applies after normalizing non-standard user_id (per-session isolated & stable).
 			maskedAccount := &Account{ID: 401, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"session_id_masking_enabled": true}}
 			maskedOut, err := svc.RewriteUserIDWithMasking(context.Background(), []byte(tc.body), maskedAccount, "", deviceID, "claude-cli/2.1.120 (external, cli)")
+			require.NoError(t, err)
+			maskedOut2, err := svc.RewriteUserIDWithMasking(context.Background(), []byte(tc.body), maskedAccount, "", deviceID, "claude-cli/2.1.120 (external, cli)")
 			require.NoError(t, err)
 			parsedMasked := ParseMetadataUserID(gjson.GetBytes(maskedOut, "metadata.user_id").String())
 			require.NotNil(t, parsedMasked)
 			require.Equal(t, deviceID, parsedMasked.DeviceID)
 			require.Equal(t, "", parsedMasked.AccountUUID)
-			require.Equal(t, maskedSess, parsedMasked.SessionID)
+			require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`, parsedMasked.SessionID)
+			require.Equal(t, gjson.GetBytes(maskedOut, "metadata.user_id").String(), gjson.GetBytes(maskedOut2, "metadata.user_id").String())
 		})
 	}
 }
@@ -674,8 +723,6 @@ func TestAccountTestService_ClaudeOAuthReusesUnifiedFingerprintAndDeviceID(t *te
 	cache := newHardeningIdentityCache()
 	store := newFakeClaudeDeviceIDStore()
 	deviceID := strings.Repeat("ab", 32)
-	maskedSess := "55555555-6666-4777-8888-999999999999"
-	cache.maskedSessions[501] = maskedSess
 	cache.fingerprints[501] = &Fingerprint{
 		ClientID:                deviceID,
 		UserAgent:               "claude-cli/2.1.332 (external, cli)",
@@ -730,8 +777,8 @@ func TestAccountTestService_ClaudeOAuthReusesUnifiedFingerprintAndDeviceID(t *te
 		require.NotNil(t, parsed)
 		require.Equal(t, deviceID, parsed.DeviceID)
 		require.Equal(t, "acc-uuid-501", parsed.AccountUUID)
-		require.Equal(t, maskedSess, parsed.SessionID)
-		require.Equal(t, maskedSess, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
+		require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`, parsed.SessionID)
+		require.Equal(t, parsed.SessionID, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
 	}
 }
 

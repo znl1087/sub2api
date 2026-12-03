@@ -121,9 +121,21 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 // Forward 转发请求到Claude API
 func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) (result *ForwardResult, err error) {
 	startTime := time.Now()
+	resetClaudeOAuthAttemptState(c)
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
+	// 同请求 failover 保护：若本次账号尝试以 UpstreamFailoverError 失败，恢复调用方的
+	// parsed.Body / parsed.Model，避免前一个失败账号的 metadata.user_id / system 改写污染下一个账号。
+	origParsedBody := append([]byte(nil), parsed.Body.Bytes()...)
+	origParsedModel := parsed.Model
+	defer func() {
+		var failoverErr *UpstreamFailoverError
+		if err != nil && errors.As(err, &failoverErr) {
+			_ = parsed.ReplaceBody(origParsedBody)
+			parsed.Model = origParsedModel
+		}
+	}()
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
 	if account != nil {
@@ -271,22 +283,33 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				}
 			}
 
-			normalizeOpts := claudeOAuthNormalizeOptions{
-				clientOS: c.Request.Header.Get("X-Stainless-OS"),
+			normalizeOpts := claudeOAuthNormalizeOptions{}
+			if c != nil && c.Request != nil {
+				normalizeOpts.clientOS = c.Request.Header.Get("X-Stainless-OS")
 			}
-			if s.identityService != nil && c != nil && c.Request != nil {
-				fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, c.Request.Header)
-				if err == nil && fp != nil {
-					// metadata 透传开启时跳过 metadata 注入
-					mimicMPT := false
-					if s.settingService != nil {
-						_, mimicMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
+			if s.identityService != nil {
+				var reqHeaders http.Header
+				if c != nil && c.Request != nil {
+					reqHeaders = c.Request.Header
+				}
+				fp, fpErr := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, reqHeaders)
+				if fpErr != nil {
+					fp = nil
+				}
+				// metadata 透传开启时跳过 metadata 注入
+				mimicMPT := false
+				if s.settingService != nil {
+					_, mimicMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
+				}
+				if !mimicMPT {
+					attemptSession := s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, parsed)
+					sessionID := ""
+					if attemptSession != nil {
+						sessionID = attemptSession.OutboundSession
 					}
-					if !mimicMPT {
-						if metadataUserID := s.buildOAuthMetadataUserID(parsed, account, fp); metadataUserID != "" {
-							normalizeOpts.injectMetadata = true
-							normalizeOpts.metadataUserID = metadataUserID
-						}
+					if metadataUserID := s.buildOAuthMetadataUserIDWithSession(ctx, parsed, account, fp, sessionID); metadataUserID != "" {
+						normalizeOpts.injectMetadata = true
+						normalizeOpts.metadataUserID = metadataUserID
 					}
 				}
 			}

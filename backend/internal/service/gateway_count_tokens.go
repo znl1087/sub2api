@@ -18,6 +18,7 @@ import (
 // ForwardCountTokens 转发 count_tokens 请求到上游 API
 // 特点：不记录使用量、仅支持非流式响应
 func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) error {
+	resetClaudeOAuthAttemptState(c)
 	if parsed == nil {
 		s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return fmt.Errorf("parse request: empty request")
@@ -503,23 +504,33 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	}
 
 	// OAuth 账号：应用统一指纹和重写 userID（受设置开关控制）
-	// 如果启用了会话ID伪装，会在重写后替换 session 部分为固定值
+	// 按客户端会话边界隔离出站 session_id，跨号切号自动重生全新随机 UUID v4。
 	ctEnableFP, ctEnableMPT := true, false
 	if s.settingService != nil {
 		ctEnableFP, ctEnableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
-	var ctFingerprint *Fingerprint
+	var (
+		ctFingerprint    *Fingerprint
+		ctAttemptSession *claudeOAuthAttemptSessionState
+	)
 	if account.IsOAuth() && s.identityService != nil {
 		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, clientHeaders)
 		if err == nil {
 			ctFingerprint = fp
-			if !ctEnableMPT {
-				accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
-				deviceID := resolveAccountClaudeDeviceID(account, fp)
-				if deviceID != "" {
-					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, deviceID, fp.UserAgent); err == nil && len(newBody) > 0 {
-						body = newBody
-					}
+		}
+		if !ctEnableMPT {
+			ctAttemptSession = s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, nil)
+			accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+			deviceID := resolveAccountClaudeDeviceID(account, fp)
+			fpUA := ""
+			if fp != nil {
+				fpUA = fp.UserAgent
+			} else {
+				fpUA = account.ClaudeVersionProfile().UserAgent()
+			}
+			if deviceID != "" && ctAttemptSession != nil && ctAttemptSession.OutboundSession != "" {
+				if newBody, err := s.identityService.RewriteUserIDWithSession(body, accountUUID, deviceID, fpUA, ctAttemptSession.OutboundSession); err == nil && len(newBody) > 0 {
+					body = newBody
 				}
 			}
 		}
@@ -530,12 +541,17 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	if ctEnableFP {
 		billingFingerprint = ctFingerprint
 	}
-	// 一致性铁律：同一次请求内只取一次版本特征，billing cc_version、出站 User-Agent、
-	// anthropic-beta 集合共用这一份 profile（同 buildUpstreamRequest）。
+	// 一致性铁律：同一次请求内只取一次版本特征，billing cc_version / cc_entrypoint、
+	// 出站 User-Agent、anthropic-beta 集合共用这一份决策（同 buildUpstreamRequest）。
 	ctAccountProfile := account.ClaudeVersionProfile()
 	ctMimicUserAgent := ctAccountProfile.UserAgent()
-	if billingUA := effectiveBillingUserAgent(ctMimicUserAgent, tokenType, mimicClaudeCode, billingFingerprint); billingUA != "" {
-		body = syncBillingHeaderVersion(body, billingUA)
+	ctOutboundUA := ""
+	if tokenType == "oauth" {
+		var ctTargetEntrypoint string
+		ctOutboundUA, ctTargetEntrypoint = resolveClaudeOAuthOutboundUAAndEntrypoint(
+			ctMimicUserAgent, mimicClaudeCode, billingFingerprint, clientHeaders, body,
+		)
+		body = syncBillingHeaderVersionAndEntrypoint(body, ctOutboundUA, ctTargetEntrypoint)
 	}
 
 	// === 计算最终 anthropic-beta header（先于 body sanitize 与 CCH 签名）===
@@ -601,7 +617,12 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 
 	// OAuth + mimic Claude Code：强制注入 CLI 指纹 header
 	if tokenType == "oauth" && mimicClaudeCode {
-		applyClaudeCodeMimicHeaders(req, false, &ctAccountProfile, c.Request.Header)
+		applyClaudeCodeMimicHeaders(req, false, &ctAccountProfile, clientHeaders)
+	}
+
+	// OAuth 出站 User-Agent 强制与已同步的 billing cc_version / cc_entrypoint 保持严格一致。
+	if tokenType == "oauth" && ctOutboundUA != "" {
+		setHeaderRaw(req.Header, "User-Agent", ctOutboundUA)
 	}
 
 	// 写入最终 anthropic-beta header（Del 一次避免白名单透传值残留）
@@ -611,12 +632,24 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	}
 
 	// X-Claude-Code-Session-Id：真实 CLI 每条请求都带，且与 metadata.user_id 的
-	// session_id 相同。客户端没带时按 body 补齐，带了则用 body 的会话值覆盖，
-	// 避免头与体指向两个不同的会话。
+	// session_id 相同。客户端没带时按 body 补齐，带了则用重写后的会话值覆盖；
+	// 即使客户端仅带了 X-Claude-Code-Session-Id 而未带 metadata.user_id，也不得透传原始值。
+	ctSessionHeaderSet := false
 	if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
 		if parsed := ParseMetadataUserID(uid); parsed != nil {
 			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
+			ctSessionHeaderSet = true
 		}
+	}
+	if !ctSessionHeaderSet && tokenType == "oauth" && !ctEnableMPT && ctAttemptSession != nil && ctAttemptSession.OutboundSession != "" {
+		if getHeaderRaw(req.Header, "X-Claude-Code-Session-Id") != "" || ClaudeCodeSessionIDFromHeader(c) != "" {
+			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", ctAttemptSession.OutboundSession)
+		}
+	}
+
+	// 跨号切换附带头部卫生：清除客户端透传的 X-Claude-Code-Prev-Message-Id。
+	if tokenType == "oauth" && isClaudeOAuthAccountSwitched(ctx, c, ctAttemptSession) {
+		deleteHeaderAllForms(req.Header, "X-Claude-Code-Prev-Message-Id")
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）

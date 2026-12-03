@@ -83,36 +83,68 @@ func isAcceptableFingerprintUserAgent(ua string) bool {
 	return major <= currentMajor+maxClaudeCLIMajorVersionSkew
 }
 
+// sanitizeClaudeCLIUserAgent 将 claude-cli UA 括号部分严格归一化为第一方白名单形态：
+// 仅保留标准 "(external, cli)" 或 "(external, sdk-cli)"；任何第三方 harness / agent-sdk
+// 后缀（如 t3-code、orca、agent-sdk/*、claude-desktop-3p、sdk-ts）或裸版本均归一化为
+// "claude-cli/<ver> (external, sdk-cli)"，避免毒化账号级 Redis 指纹。
+func sanitizeClaudeCLIUserAgent(ua string) (string, bool) {
+	trimmed := strings.TrimSpace(ua)
+	if extractProduct(trimmed) != claudeCLIUserAgentProduct {
+		return ua, false
+	}
+	version := ExtractCLIVersion(trimmed)
+	if version == "" || !claudeCLIUAVersionPrefixRegex.MatchString(trimmed) {
+		return ua, false
+	}
+	entrypoint, _ := parseClaudeCLIUAEntrypoint(trimmed)
+	if entrypoint != EntrypointCLI {
+		entrypoint = EntrypointSDKCLI
+	}
+	canonical := claudeCLIUserAgentProduct + "/" + version + " (external, " + entrypoint + ")"
+	return canonical, canonical != ua
+}
+
+// parseClaudeCLIUAEntrypoint 解析 claude-cli UA 的第一方入口形态。
+// 仅当括号部分精确为 "(external, cli)" 或 "(external, sdk-cli)" 时返回对应入口名；
+// 含第三方 harness / agent-sdk 后缀或其它形态时返回 entrypoint=""、isClaudeCLI=true。
+func parseClaudeCLIUAEntrypoint(ua string) (entrypoint string, isClaudeCLI bool) {
+	trimmed := strings.TrimSpace(ua)
+	if extractProduct(trimmed) != claudeCLIUserAgentProduct {
+		return "", false
+	}
+	loc := claudeCLIUAVersionPrefixRegex.FindStringIndex(trimmed)
+	if loc == nil {
+		return "", false
+	}
+	suffix := strings.TrimSpace(trimmed[loc[1]:])
+	switch suffix {
+	case "(external, cli)":
+		return EntrypointCLI, true
+	case "(external, sdk-cli)":
+		return EntrypointSDKCLI, true
+	default:
+		return "", true
+	}
+}
+
 // floorClaudeCLIUserAgentVersion 把 claude-cli UA 中的版本号抬升到运行期生效版本
-// （claude.EffectiveCLIVersion()）下限：低于下限时就地升到下限并返回 changed=true，否则原样返回。
-//
-// 为什么需要这条：账号级指纹"只升不降"、活跃账号懒续期后近乎永不过期，且系统内没有重置
-// 入口，defaultFingerprint 只在首次创建指纹时使用。存量账号缓存里的 claude-cli 版本停留在
-// 历史值（如 claude-cli/2.1.220），客户端送来更旧的版本时 isNewerVersion 不会触发升级——
-// 仅升 CLICurrentVersion 常量对所有已有账号完全无效，上游按指纹 UA 做客户端版本闸门
-// （如 Fable 5.1 要求 >= 2.1.251）时旧指纹永远过不去。
-//
-// 约束：
-//   - 只对 claude-cli 产品生效，其它产品一律不动，避免误伤别的合法客户端；
-//   - 只升不降：版本等于或高于 CLICurrentVersion（含客户端上报的更新版本）时不做任何改动；
-//   - 只替换 claude-cli/ 后的版本号段，UA 其余部分（如 "(external, claude-desktop-3p,
-//     agent-sdk/0.3.100)"）原样保留，不重建整个字符串、不退化为 defaultFingerprint.UserAgent；
-//   - X-Stainless-* 字段不在此处理，维持调用方的既有 merge 语义。
+// （claude.EffectiveCLIVersion()）下限，并同时清洗非第一方括号后缀。
 func floorClaudeCLIUserAgentVersion(ua string) (string, bool) {
 	if extractProduct(ua) != claudeCLIUserAgentProduct {
 		return ua, false
 	}
+	sanitized, sanitizedChanged := sanitizeClaudeCLIUserAgent(ua)
 	// 用 EffectiveCLIVersion()（面板/同步的运行期值，经 IsSupportedCLIVersion
 	// 校验、恒 >= 内置基线）而非静态基线 CLICurrentVersion：
 	// 运行期同步到更高版本后，存量低版本指纹才能被抬到新版本；"只升不降"语义不变。
 	floor := claude.EffectiveCLIVersion()
 	floorUA := claudeCLIUserAgentProduct + "/" + floor
-	// isNewerVersion(floor, ua) 为 true 当且仅当下限版本严格高于 ua：
-	// ua 等于或高于下限、产品名不一致、或版本无法解析时都不做改动。
-	if !isNewerVersion(floorUA, ua) {
-		return ua, false
+	// isNewerVersion(floor, sanitized) 为 true 当且仅当下限版本严格高于 sanitized：
+	// sanitized 等于或高于下限、产品名不一致、或版本无法解析时都不做版本抬升。
+	if !isNewerVersion(floorUA, sanitized) {
+		return sanitized, sanitizedChanged
 	}
-	floored := claudeCLIUAVersionPrefixRegex.ReplaceAllString(ua, "${1}/"+floor)
+	floored := claudeCLIUAVersionPrefixRegex.ReplaceAllString(sanitized, "${1}/"+floor)
 	if floored == ua {
 		return ua, false
 	}
@@ -120,7 +152,8 @@ func floorClaudeCLIUserAgentVersion(ua string) (string, bool) {
 }
 
 // pinUserAgentVersion 把 UA 的 claude-cli 版本段抬到至少 version（只升不降），
-// 保留 UA 其余部分；UA 不是 claude-cli、或版本段无法定位时整体换成该版本的标准形态。
+// 同时将 claude-cli 括号部分清洗为第一方白名单形态；UA 不是 claude-cli、或版本段
+// 无法定位时整体换成该版本的标准形态。
 //
 // 为什么是"只升不降"而不是"必须正好是它"：
 //   - 客户端版本低于账号绑定版本 → 抬到账号版本，否则与 billing cc_version 打脸；
@@ -132,17 +165,18 @@ func floorClaudeCLIUserAgentVersion(ua string) (string, bool) {
 func pinUserAgentVersion(ua, version string) (string, bool) {
 	version = strings.TrimSpace(version)
 	if version == "" {
-		return ua, false
+		return sanitizeClaudeCLIUserAgent(ua)
 	}
 	if extractProduct(ua) != claudeCLIUserAgentProduct || !claudeCLIUAVersionPrefixRegex.MatchString(ua) {
 		pinned := claudeCLIUserAgentProduct + "/" + version + " (external, sdk-cli)"
 		return pinned, pinned != ua
 	}
+	sanitized, _ := sanitizeClaudeCLIUserAgent(ua)
 	floorUA := claudeCLIUserAgentProduct + "/" + version
-	if !isNewerVersion(floorUA, ua) {
-		return ua, false // 客户端版本已不低于账号版本，保持原样
+	if !isNewerVersion(floorUA, sanitized) {
+		return sanitized, sanitized != ua // 客户端版本已不低于账号版本，保持清洗后的形态
 	}
-	pinned := claudeCLIUAVersionPrefixRegex.ReplaceAllString(ua, "${1}/"+version)
+	pinned := claudeCLIUAVersionPrefixRegex.ReplaceAllString(sanitized, "${1}/"+version)
 	return pinned, pinned != ua
 }
 
@@ -196,23 +230,47 @@ func cloneFingerprint(fp *Fingerprint) *Fingerprint {
 	return &clone
 }
 
+// OutboundSessionBinding 记录单个客户端会话当前绑定的上游账号与出站 Claude session UUID。
+// 按客户端会话键独立存储，保证同一账号下不同用户/不同会话绝不合流；
+// 一旦检测到账号切换（含 A->B 与 A->B->A），立即覆盖为全新随机 UUID v4。
+type OutboundSessionBinding struct {
+	AccountID int64  `json:"account_id"`
+	SessionID string `json:"session_id"`
+}
+
+// OutboundSessionResolution 表示本次出站 session_id 解析结果。
+type OutboundSessionResolution struct {
+	SessionID       string
+	AccountSwitched bool
+}
+
+const outboundSessionBindingTTL = 24 * time.Hour
+
 // IdentityCache defines cache operations for identity service
 type IdentityCache interface {
 	GetFingerprint(ctx context.Context, accountID int64) (*Fingerprint, error)
 	SetFingerprint(ctx context.Context, accountID int64, fp *Fingerprint) error
-	// GetMaskedSessionID 获取固定的会话ID（用于会话ID伪装功能）
-	// 返回的 sessionID 是一个 UUID 格式的字符串
-	// 如果不存在或已过期（15分钟无请求），返回空字符串
+	// GetMaskedSessionID 获取固定的会话ID（旧账号级接口，已由按会话隔离的 OutboundSessionBinding 取代）
 	GetMaskedSessionID(ctx context.Context, accountID int64) (string, error)
-	// SetMaskedSessionID 设置固定的会话ID，TTL 为 15 分钟
-	// 每次调用都会刷新 TTL
+	// SetMaskedSessionID 设置固定的会话ID（旧账号级接口，已由按会话隔离的 OutboundSessionBinding 取代）
 	SetMaskedSessionID(ctx context.Context, accountID int64, sessionID string) error
+	// GetOutboundSessionBinding 读取单个客户端会话当前绑定的上游账号与出站 session_id。
+	// 未命中时返回 (nil, nil)；仅在缓存/网络故障时返回非 nil error。
+	GetOutboundSessionBinding(ctx context.Context, sessionKey string) (*OutboundSessionBinding, error)
+	// SetOutboundSessionBinding 写入/续期单个客户端会话与 (accountID, sessionID) 的绑定。
+	SetOutboundSessionBinding(ctx context.Context, sessionKey string, binding *OutboundSessionBinding, ttl time.Duration) error
 }
 
 // fingerprintNXCache is an optional extension implemented by Redis IdentityCache
 // to support atomic cold-start SET NX across multiple instances.
 type fingerprintNXCache interface {
 	SetFingerprintNX(ctx context.Context, accountID int64, fp *Fingerprint) (bool, error)
+}
+
+// outboundSessionBindingNXCache is an optional extension implemented by Redis IdentityCache
+// to support atomic cold-start SET NX for per-conversation outbound session bindings.
+type outboundSessionBindingNXCache interface {
+	SetOutboundSessionBindingNX(ctx context.Context, sessionKey string, binding *OutboundSessionBinding, ttl time.Duration) (bool, error)
 }
 
 // ClaudeDeviceIDStore persists and reads the canonical per-account Claude device_id
@@ -229,6 +287,7 @@ type IdentityService struct {
 	cache         IdentityCache
 	deviceIDStore ClaudeDeviceIDStore
 	fpFlight      singleflight.Group
+	sessionFlight singleflight.Group
 }
 
 // NewIdentityService 创建新的IdentityService
@@ -593,6 +652,10 @@ func (s *IdentityService) applyCachedFingerprintMutations(
 ) bool {
 	clientUA := strings.TrimSpace(headers.Get("User-Agent"))
 	uaAcceptable := isAcceptableFingerprintUserAgent(clientUA)
+	sanitizedClientUA := clientUA
+	if uaAcceptable {
+		sanitizedClientUA, _ = sanitizeClaudeCLIUserAgent(clientUA)
+	}
 
 	// 只在真正阻止了一次写入时记录，便于定位污染源，同时避免被毒化客户端的
 	// 高频重试刷屏（无重置头的 429 会落到 5 秒兜底冷却，重试相当密集）。
@@ -616,28 +679,39 @@ func (s *IdentityService) applyCachedFingerprintMutations(
 		logger.LegacyPrintf("service.identity",
 			"Replaced malformed cached fingerprint for account %d: %q -> %q",
 			accountID, poisoned, cached.UserAgent)
-	} else if uaAcceptable && isClaudeCLIUserAgent(clientUA) && !isClaudeCLIUserAgent(cached.UserAgent) {
-		// 缓存里的身份不是 claude-cli（首次请求来自 curl / SDK 探针，形态合法所以
-		// 不会被上面的自愈逻辑拦下），而当前客户端是真 CLI：整体换成客户端的。
-		// 否则账号会永久用 curl/x.y 的 UA 和 SDK 默认 stainless 值出站。
-		mergeHeadersIntoFingerprint(cached, headers)
-		needWrite = true
-		logger.LegacyPrintf("service.identity",
-			"Replaced non-CLI cached fingerprint for account %d: %q -> %q", accountID, cached.UserAgent, clientUA)
 	} else {
-		// 客户端送来更新版本时的常规升级：merge 语义 — 仅更新请求中实际携带的字段，
-		// 保留缓存值，避免缺失的头被硬编码默认值覆盖（如新 CLI 版本 + 旧 SDK 默认值的不一致）
-		if uaAcceptable && isNewerVersion(clientUA, cached.UserAgent) {
+		// 存量自愈：清洗 Redis 中已被第三方 harness / agent-sdk 后缀毒化的 claude-cli UA
+		//（如 "claude-cli/2.1.334 (external, t3-code, agent-sdk/0.3.321)"），立即写回标准形态。
+		if sanitizedCached, healed := sanitizeClaudeCLIUserAgent(cached.UserAgent); healed {
+			poisoned := cached.UserAgent
+			cached.UserAgent = sanitizedCached
+			needWrite = true
+			logger.LegacyPrintf("service.identity",
+				"Sanitized poisoned cached fingerprint for account %d: %q -> %q",
+				accountID, poisoned, cached.UserAgent)
+		}
+
+		if uaAcceptable && isClaudeCLIUserAgent(sanitizedClientUA) && !isClaudeCLIUserAgent(cached.UserAgent) {
+			// 缓存里的身份不是 claude-cli（首次请求来自 curl / SDK 探针，形态合法所以
+			// 不会被上面的自愈逻辑拦下），而当前客户端是真 CLI：整体换成客户端的。
+			// 否则账号会永久用 curl/x.y 的 UA 和 SDK 默认 stainless 值出站。
+			oldUA := cached.UserAgent
 			mergeHeadersIntoFingerprint(cached, headers)
 			needWrite = true
-			logger.LegacyPrintf("service.identity", "Updated fingerprint for account %d: %s (merge update)", accountID, clientUA)
+			logger.LegacyPrintf("service.identity",
+				"Replaced non-CLI cached fingerprint for account %d: %q -> %q", accountID, oldUA, cached.UserAgent)
+		} else if uaAcceptable && isNewerVersion(sanitizedClientUA, cached.UserAgent) {
+			// 客户端送来更新版本时的常规升级：merge 语义 — 仅更新请求中实际携带的字段，
+			// 保留缓存值，避免缺失的头被硬编码默认值覆盖（如新 CLI 版本 + 旧 SDK 默认值的不一致）
+			mergeHeadersIntoFingerprint(cached, headers)
+			needWrite = true
+			logger.LegacyPrintf("service.identity", "Updated fingerprint for account %d: %s (merge update)", accountID, cached.UserAgent)
 		}
 	}
 
 	// 版本钉住（pin）：heal 与 healthy 两条缓存命中路径共同的后置条件，作用在
-	// 上面的客户端常规升级之后、把结果覆盖掉。账号绑定的版本是唯一事实来源：
-	// UA 版本段、X-Stainless-* 必须与 billing cc_version / beta 集合 / TLS 握手
-	// 同源，否则"UA 说 2.1.311、cc_version 说 2.1.26x"就是拼接痕迹。
+	// 上面的客户端常规升级之后。此处 cached.UserAgent 已经过形态清洗，因此 changed
+	// 仅在版本段被抬升（或非 claude-cli 被替换）时为 true，对应连带同步 stainless。
 	if pinnedUA, changed := pinUserAgentVersion(cached.UserAgent, profile.Version); changed {
 		logger.LegacyPrintf("service.identity",
 			"Pinned cached fingerprint claude-cli version for account %d: %s -> %s", accountID, cached.UserAgent, pinnedUA)
@@ -664,10 +738,9 @@ func (s *IdentityService) createFingerprintFromHeaders(headers http.Header, prof
 	fp := &Fingerprint{}
 
 	// 获取User-Agent：只接受形态合法且版本合理的值，否则回退默认指纹。
-	// 首次创建同样是持久化写入，必须与升级路径共用同一套校验。
+	// 首次创建同样是持久化写入，必须清洗第三方 harness / agent-sdk 后缀后再钉住版本。
 	if ua := strings.TrimSpace(headers.Get("User-Agent")); isAcceptableFingerprintUserAgent(ua) {
-		// 形态保留客户端的（如 "(external, claude-desktop-3p, agent-sdk/0.3.100)"），
-		// 版本段钉到账号绑定版本，与后续请求的 pin 语义一致。
+		ua, _ = sanitizeClaudeCLIUserAgent(ua)
 		fp.UserAgent, _ = pinUserAgentVersion(ua, profile.Version)
 	} else {
 		fp.UserAgent = profile.UserAgent()
@@ -692,8 +765,9 @@ func (s *IdentityService) createFingerprintFromHeaders(headers http.Header, prof
 // 与 createFingerprintFromHeaders 的区别：后者用于首次创建，缺失头回退到 defaultFingerprint；
 // 本函数用于升级更新，缺失头保留缓存值，避免将已知的真实值退化为硬编码默认值
 func mergeHeadersIntoFingerprint(fp *Fingerprint, headers http.Header) {
-	// User-Agent：版本升级的触发条件，一定存在
-	if ua := headers.Get("User-Agent"); ua != "" {
+	// User-Agent：版本升级的触发条件，写入前必须清洗第三方 harness / agent-sdk 后缀
+	if ua := strings.TrimSpace(headers.Get("User-Agent")); ua != "" {
+		ua, _ = sanitizeClaudeCLIUserAgent(ua)
 		fp.UserAgent = ua
 	}
 	// X-Stainless-* 头：仅在请求中实际携带时才更新，否则保留缓存值
@@ -727,9 +801,10 @@ func (s *IdentityService) ApplyFingerprint(req *http.Request, fp *Fingerprint) {
 		return
 	}
 
-	// 设置user-agent
+	// 设置user-agent（纵深防御：即使调用方直接传入未清洗的 Fingerprint，也禁止透传第三方 harness 后缀）
 	if fp.UserAgent != "" {
-		setHeaderRaw(req.Header, "User-Agent", fp.UserAgent)
+		ua, _ := sanitizeClaudeCLIUserAgent(fp.UserAgent)
+		setHeaderRaw(req.Header, "User-Agent", ua)
 	}
 
 	// 设置x-stainless-*头（保持与 claude.DefaultHeaders() 一致的大小写）
@@ -820,89 +895,356 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
 	return newBody, nil
 }
 
-// RewriteUserIDWithMasking 重写body中的metadata.user_id，支持会话ID伪装
-// 如果账号启用了会话ID伪装（session_id_masking_enabled），
-// 则在完成常规重写后，将 session 部分替换为固定的伪装ID（15分钟内保持不变）
-//
-// 重要：此函数使用 sjson.SetBytes 保留其他字段的原始字节，
-// 避免重新序列化导致 thinking 块等内容被修改。
-func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []byte, account *Account, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
+// hashOutboundSessionKey 将逻辑客户端会话键规范化为固定长度的 64 位小写 hex 缓存键。
+func hashOutboundSessionKey(clientSessionKey string) string {
+	sum := sha256.Sum256([]byte("sub2api:claude-outbound-session:v1:" + clientSessionKey))
+	return hex.EncodeToString(sum[:])
+}
+
+// ResolveOutboundSessionID 按客户端会话边界解析并持久化当前账号对应的出站 session_id：
+//   - 同账号下不同客户端会话各自独立，绝不合流为同一个全局 UUID；
+//   - 同客户端会话在同一账号上连续多轮复用同一个出站 UUID 并续期 TTL；
+//   - 只要发生账号切换（lastAccountID != currentAccountID，含 A->B 与 A->B->A）
+//     或同请求 failover 换号（forceRotate=true），立即生成全新随机 UUID v4 并覆盖绑定；
+//   - 缓存故障时安全降级：failover 切号直接生成新随机 UUID v4，常规读失败降级为账号隔离的
+//     SHA256(accountID::clientSessionKey)，绝不跨号共用或透传原始客户端 session_id。
+func (s *IdentityService) ResolveOutboundSessionID(
+	ctx context.Context,
+	account *Account,
+	clientSessionKey string,
+	forceRotate bool,
+) OutboundSessionResolution {
+	fallbackSeed := ""
+	if account != nil && clientSessionKey != "" {
+		fallbackSeed = fmt.Sprintf("%d::%s", account.ID, clientSessionKey)
+	}
+	return s.resolveOutboundSessionID(ctx, account, clientSessionKey, forceRotate, fallbackSeed)
+}
+
+func (s *IdentityService) resolveOutboundSessionID(
+	ctx context.Context,
+	account *Account,
+	clientSessionKey string,
+	forceRotate bool,
+	fallbackSeed string,
+) OutboundSessionResolution {
 	if account == nil {
+		return OutboundSessionResolution{
+			SessionID:       generateRandomUUID(),
+			AccountSwitched: forceRotate,
+		}
+	}
+	clientSessionKey = strings.TrimSpace(clientSessionKey)
+	if clientSessionKey == "" {
+		return OutboundSessionResolution{
+			SessionID:       generateRandomUUID(),
+			AccountSwitched: forceRotate,
+		}
+	}
+	if fallbackSeed == "" {
+		fallbackSeed = fmt.Sprintf("%d::%s", account.ID, clientSessionKey)
+	}
+	deterministicFallback := func() string {
+		return generateUUIDFromSeed(fallbackSeed)
+	}
+	newFreshUUID := func(avoid string) string {
+		id := generateRandomUUID()
+		if avoid != "" && id == avoid {
+			id = generateRandomUUID()
+		}
+		return id
+	}
+
+	if s.cache == nil {
+		if forceRotate {
+			return OutboundSessionResolution{
+				SessionID:       newFreshUUID(""),
+				AccountSwitched: true,
+			}
+		}
+		return OutboundSessionResolution{
+			SessionID:       deterministicFallback(),
+			AccountSwitched: false,
+		}
+	}
+
+	cacheKey := hashOutboundSessionKey(clientSessionKey)
+	binding, err := s.cache.GetOutboundSessionBinding(ctx, cacheKey)
+	if err != nil {
+		logger.LegacyPrintf("service.identity", "Warning: failed to get outbound session binding for account %d: %v", account.ID, err)
+		if forceRotate {
+			return OutboundSessionResolution{
+				SessionID:       newFreshUUID(""),
+				AccountSwitched: true,
+			}
+		}
+		return OutboundSessionResolution{
+			SessionID:       deterministicFallback(),
+			AccountSwitched: false,
+		}
+	}
+
+	// 同账号续聊且非同请求 failover 换号：复用已绑定的出站 UUID 并刷新 TTL。
+	if binding != nil && binding.AccountID == account.ID && strings.TrimSpace(binding.SessionID) != "" && !forceRotate {
+		if setErr := s.cache.SetOutboundSessionBinding(ctx, cacheKey, binding, outboundSessionBindingTTL); setErr != nil {
+			logger.LegacyPrintf("service.identity", "Warning: failed to refresh outbound session binding for account %d: %v", account.ID, setErr)
+		}
+		return OutboundSessionResolution{
+			SessionID:       binding.SessionID,
+			AccountSwitched: false,
+		}
+	}
+
+	// 账号切换（含跨请求 A->B、A->B->A 与同请求 failover）：必须生成全新随机 UUID v4。
+	if forceRotate || (binding != nil && binding.AccountID != 0 && binding.AccountID != account.ID) {
+		prevSID := ""
+		var prevAcc int64
+		if binding != nil {
+			prevSID = binding.SessionID
+			prevAcc = binding.AccountID
+		}
+		freshSID := newFreshUUID(prevSID)
+		nextBinding := &OutboundSessionBinding{
+			AccountID: account.ID,
+			SessionID: freshSID,
+		}
+		if setErr := s.cache.SetOutboundSessionBinding(ctx, cacheKey, nextBinding, outboundSessionBindingTTL); setErr != nil {
+			logger.LegacyPrintf("service.identity", "Warning: failed to persist rotated outbound session binding for account %d: %v", account.ID, setErr)
+		}
+		slog.Debug("outbound_session_rotated_on_account_switch",
+			"prev_account_id", prevAcc,
+			"account_id", account.ID,
+			"force_rotate", forceRotate,
+			"new_session_id", freshSID,
+		)
+		return OutboundSessionResolution{
+			SessionID:       freshSID,
+			AccountSwitched: true,
+		}
+	}
+
+	// 冷启动（缓存未命中）：同 (sessionKey, accountID) 走 singleflight + 可选 SET NX 避免并发生成双 UUID。
+	flightKey := fmt.Sprintf("%s::%d", cacheKey, account.ID)
+	val, _, _ := s.sessionFlight.Do(flightKey, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), identityFlightTimeout)
+		defer cancel()
+
+		current, getErr := s.cache.GetOutboundSessionBinding(sfCtx, cacheKey)
+		if getErr != nil {
+			logger.LegacyPrintf("service.identity", "Warning: failed to re-read outbound session binding for account %d: %v", account.ID, getErr)
+			return OutboundSessionResolution{
+				SessionID:       deterministicFallback(),
+				AccountSwitched: false,
+			}, nil
+		}
+		if current != nil && strings.TrimSpace(current.SessionID) != "" {
+			if current.AccountID == account.ID {
+				_ = s.cache.SetOutboundSessionBinding(sfCtx, cacheKey, current, outboundSessionBindingTTL)
+				return OutboundSessionResolution{
+					SessionID:       current.SessionID,
+					AccountSwitched: false,
+				}, nil
+			}
+			freshSID := newFreshUUID(current.SessionID)
+			nextBinding := &OutboundSessionBinding{
+				AccountID: account.ID,
+				SessionID: freshSID,
+			}
+			if setErr := s.cache.SetOutboundSessionBinding(sfCtx, cacheKey, nextBinding, outboundSessionBindingTTL); setErr != nil {
+				logger.LegacyPrintf("service.identity", "Warning: failed to persist rotated outbound session binding for account %d: %v", account.ID, setErr)
+			}
+			return OutboundSessionResolution{
+				SessionID:       freshSID,
+				AccountSwitched: true,
+			}, nil
+		}
+
+		var initialSID string
+		if account.IsSessionIDMaskingEnabled() {
+			initialSID = newFreshUUID("")
+		} else {
+			initialSID = deterministicFallback()
+		}
+		candidate := &OutboundSessionBinding{
+			AccountID: account.ID,
+			SessionID: initialSID,
+		}
+		if nxCache, ok := s.cache.(outboundSessionBindingNXCache); ok {
+			created, setErr := nxCache.SetOutboundSessionBindingNX(sfCtx, cacheKey, candidate, outboundSessionBindingTTL)
+			if setErr != nil {
+				logger.LegacyPrintf("service.identity", "Warning: failed to persist outbound session binding (SET NX) for account %d: %v", account.ID, setErr)
+				return OutboundSessionResolution{
+					SessionID:       deterministicFallback(),
+					AccountSwitched: false,
+				}, nil
+			}
+			if !created {
+				if winner, winErr := s.cache.GetOutboundSessionBinding(sfCtx, cacheKey); winErr == nil && winner != nil && strings.TrimSpace(winner.SessionID) != "" {
+					if winner.AccountID == account.ID {
+						return OutboundSessionResolution{
+							SessionID:       winner.SessionID,
+							AccountSwitched: false,
+						}, nil
+					}
+					freshSID := newFreshUUID(winner.SessionID)
+					nextBinding := &OutboundSessionBinding{
+						AccountID: account.ID,
+						SessionID: freshSID,
+					}
+					_ = s.cache.SetOutboundSessionBinding(sfCtx, cacheKey, nextBinding, outboundSessionBindingTTL)
+					return OutboundSessionResolution{
+						SessionID:       freshSID,
+						AccountSwitched: true,
+					}, nil
+				}
+			}
+			return OutboundSessionResolution{
+				SessionID:       initialSID,
+				AccountSwitched: false,
+			}, nil
+		}
+
+		if setErr := s.cache.SetOutboundSessionBinding(sfCtx, cacheKey, candidate, outboundSessionBindingTTL); setErr != nil {
+			logger.LegacyPrintf("service.identity", "Warning: failed to persist outbound session binding for account %d: %v", account.ID, setErr)
+			return OutboundSessionResolution{
+				SessionID:       deterministicFallback(),
+				AccountSwitched: false,
+			}, nil
+		}
+		return OutboundSessionResolution{
+			SessionID:       initialSID,
+			AccountSwitched: false,
+		}, nil
+	})
+	if res, ok := val.(OutboundSessionResolution); ok {
+		return res
+	}
+	return OutboundSessionResolution{
+		SessionID:       deterministicFallback(),
+		AccountSwitched: false,
+	}
+}
+
+// RewriteUserIDWithSession 使用调用方已解析好的出站 sessionID 重写 body.metadata.user_id，
+// 保持顶层字段顺序与 thinking 块字节不被破坏。
+func (s *IdentityService) RewriteUserIDWithSession(body []byte, accountUUID, cachedClientID, fingerprintUA, sessionID string) ([]byte, error) {
+	if len(body) == 0 || cachedClientID == "" || strings.TrimSpace(sessionID) == "" {
 		return body, nil
 	}
 	accountUUID = strings.TrimSpace(accountUUID)
 
-	// 先执行常规的 RewriteUserID 逻辑
-	newBody, err := s.RewriteUserID(body, account.ID, accountUUID, cachedClientID, fingerprintUA)
-	if err != nil {
-		return newBody, err
-	}
-
-	// 检查是否启用会话ID伪装
-	if !account.IsSessionIDMaskingEnabled() || s.cache == nil {
-		return newBody, nil
-	}
-
-	metadata := gjson.GetBytes(newBody, "metadata")
+	metadata := gjson.GetBytes(body, "metadata")
 	if !metadata.Exists() || metadata.Type == gjson.Null {
-		return newBody, nil
+		return body, nil
 	}
 	if !strings.HasPrefix(strings.TrimSpace(metadata.Raw), "{") {
-		return newBody, nil
+		return body, nil
 	}
 
 	userIDResult := metadata.Get("user_id")
-	if !userIDResult.Exists() || userIDResult.Type != gjson.String {
-		return newBody, nil
+	if !userIDResult.Exists() || userIDResult.Type == gjson.Null {
+		return body, nil
 	}
-	userID := userIDResult.String()
-	if userID == "" {
-		return newBody, nil
-	}
-
-	// 解析已重写的 user_id
-	uidParsed := ParseMetadataUserID(userID)
-	if uidParsed == nil {
-		return newBody, nil
-	}
-
-	// 获取或生成固定的伪装 session ID
-	maskedSessionID, err := s.cache.GetMaskedSessionID(ctx, account.ID)
-	if err != nil {
-		logger.LegacyPrintf("service.identity", "Warning: failed to get masked session ID for account %d: %v", account.ID, err)
-		return newBody, nil
+	rawUserID := ""
+	if userIDResult.Type == gjson.String {
+		rawUserID = userIDResult.String()
+		if strings.TrimSpace(rawUserID) == "" {
+			return body, nil
+		}
+	} else {
+		rawUserID = strings.TrimSpace(userIDResult.Raw)
+		if rawUserID == "" {
+			return body, nil
+		}
 	}
 
-	if maskedSessionID == "" {
-		// 首次或已过期，生成新的伪装 session ID
-		maskedSessionID = generateRandomUUID()
-		logger.LegacyPrintf("service.identity", "Generated new masked session ID for account %d: %s", account.ID, maskedSessionID)
-	}
-
-	// 刷新 TTL（每次请求都刷新，保持 15 分钟有效期）
-	if err := s.cache.SetMaskedSessionID(ctx, account.ID, maskedSessionID); err != nil {
-		logger.LegacyPrintf("service.identity", "Warning: failed to set masked session ID for account %d: %v", account.ID, err)
-	}
-
-	// 用 FormatMetadataUserID 重建（保持与 RewriteUserID 相同的格式与权威 device_id / account_uuid）
 	version := ExtractCLIVersion(fingerprintUA)
-	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, maskedSessionID, version)
+	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, strings.TrimSpace(sessionID), version)
+	if userIDResult.Type == gjson.String && newUserID == rawUserID {
+		return body, nil
+	}
 
+	newBody, err := sjson.SetBytes(body, "metadata.user_id", newUserID)
+	if err != nil {
+		return body, nil
+	}
+	return newBody, nil
+}
+
+// RewriteUserIDWithMasking 重写 body 中的 metadata.user_id，并按客户端会话边界隔离出站 session_id：
+//   - 同一账号下不同客户端会话各自获得独立的出站 UUID，不再合流为单个账号级全局 UUID；
+//   - 同一客户端会话在同一账号上连续多轮稳定复用同一 UUID；
+//   - 一旦发生账号切换（跨请求 A->B / A->B->A 或同请求 failover），立即生成全新随机 UUID v4。
+//
+// 重要：此函数使用 sjson.SetBytes 保留其他字段的原始字节，
+// 避免重新序列化导致 thinking 块等内容被修改。
+func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []byte, account *Account, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
+	if account == nil || len(body) == 0 || cachedClientID == "" {
+		return body, nil
+	}
+	accountUUID = strings.TrimSpace(accountUUID)
+
+	metadata := gjson.GetBytes(body, "metadata")
+	if !metadata.Exists() || metadata.Type == gjson.Null {
+		return body, nil
+	}
+	if !strings.HasPrefix(strings.TrimSpace(metadata.Raw), "{") {
+		return body, nil
+	}
+
+	userIDResult := metadata.Get("user_id")
+	if !userIDResult.Exists() || userIDResult.Type == gjson.Null {
+		return body, nil
+	}
+	var (
+		rawUserID string
+		parsed    *ParsedUserID
+	)
+	if userIDResult.Type == gjson.String {
+		rawUserID = userIDResult.String()
+		if strings.TrimSpace(rawUserID) == "" {
+			return body, nil
+		}
+		parsed = ParseMetadataUserID(rawUserID)
+	} else {
+		rawUserID = strings.TrimSpace(userIDResult.Raw)
+		if rawUserID == "" {
+			return body, nil
+		}
+	}
+
+	var clientSessionKey, fallbackSeed string
+	if parsed != nil && strings.TrimSpace(parsed.SessionID) != "" {
+		clientSessionKey = "sess:" + strings.TrimSpace(parsed.SessionID)
+		fallbackSeed = fmt.Sprintf("%d::%s", account.ID, parsed.SessionID)
+	} else {
+		clientSessionKey = "uid_raw:" + rawUserID
+		fallbackSeed = fmt.Sprintf("%d::raw::%s", account.ID, rawUserID)
+	}
+
+	forceRotate := false
+	if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
+		forceRotate = true
+	}
+	resolution := s.resolveOutboundSessionID(ctx, account, clientSessionKey, forceRotate, fallbackSeed)
+
+	version := ExtractCLIVersion(fingerprintUA)
+	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, resolution.SessionID, version)
 	slog.Debug("session_id_masking_applied",
 		"account_id", account.ID,
-		"before", userID,
+		"account_switched", resolution.AccountSwitched,
+		"before", rawUserID,
 		"after", newUserID,
 	)
-
-	if newUserID == userID {
-		return newBody, nil
+	if userIDResult.Type == gjson.String && newUserID == rawUserID {
+		return body, nil
 	}
 
-	maskedBody, setErr := sjson.SetBytes(newBody, "metadata.user_id", newUserID)
+	newBody, setErr := sjson.SetBytes(body, "metadata.user_id", newUserID)
 	if setErr != nil {
-		return newBody, nil
+		return body, nil
 	}
-	return maskedBody, nil
+	return newBody, nil
 }
 
 // generateRandomUUID 生成随机 UUID v4 格式字符串

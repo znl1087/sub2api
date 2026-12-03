@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -441,6 +442,16 @@ func reorderClaudeBodyKeys(body []byte) []byte {
 }
 
 func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account *Account, fp *Fingerprint) string {
+	return s.buildOAuthMetadataUserIDWithSession(context.Background(), parsed, account, fp, "")
+}
+
+func (s *GatewayService) buildOAuthMetadataUserIDWithSession(
+	ctx context.Context,
+	parsed *ParsedRequest,
+	account *Account,
+	fp *Fingerprint,
+	sessionID string,
+) string {
 	if parsed == nil || account == nil {
 		return ""
 	}
@@ -452,15 +463,28 @@ func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account
 
 	userID := resolveAccountClaudeDeviceID(account, fp)
 
-	// session_id 用"会话级稳定种子"派生（账号 + 客户端区分因子 + 首条 user 文本）：
-	// 随对话在尾部追加 messages 时保持不变，贴近真实 CC 进程级稳定的 session_id。
-	// 不复用 GenerateSessionHash —— 后者是粘性路由键、按设计逐轮变化（见其测试）。
-	var firstUserText string
-	if parsed.Body != nil {
-		firstUserText = extractFirstUserText(parsed.Body.Bytes())
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		var bodyBytes []byte
+		if parsed.Body != nil {
+			bodyBytes = parsed.Body.Bytes()
+		}
+		if s != nil && s.identityService != nil {
+			clientKey := deriveClaudeOAuthClientSessionKey(nil, bodyBytes, parsed)
+			forceRotate := false
+			if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
+				forceRotate = true
+			}
+			sessionID = s.identityService.ResolveOutboundSessionID(ctx, account, clientKey, forceRotate).SessionID
+		} else {
+			// session_id 用"会话级稳定种子"派生（账号 + 客户端区分因子 + 首条 user 文本）：
+			// 随对话在尾部追加 messages 时保持不变，贴近真实 CC 进程级稳定的 session_id。
+			// 不复用 GenerateSessionHash —— 后者是粘性路由键、按设计逐轮变化（见其测试）。
+			firstUserText := extractFirstUserText(bodyBytes)
+			seed := buildStableSessionSeed(account.ID, sessionContextDiscriminator(parsed.SessionContext), firstUserText)
+			sessionID = generateSessionUUID(seed)
+		}
 	}
-	seed := buildStableSessionSeed(account.ID, sessionContextDiscriminator(parsed.SessionContext), firstUserText)
-	sessionID := generateSessionUUID(seed)
 
 	// 根据指纹 UA 版本选择输出格式
 	var uaVersion string
@@ -562,17 +586,28 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 
 	normalizeOpts := claudeOAuthNormalizeOptions{}
 
-	if s.identityService != nil && c != nil && c.Request != nil {
-		if fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, c.Request.Header); err == nil && fp != nil {
-			mimicMPT := false
-			if s.settingService != nil {
-				_, mimicMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
+	if s.identityService != nil {
+		var reqHeaders http.Header
+		if c != nil && c.Request != nil {
+			reqHeaders = c.Request.Header
+		}
+		fp, fpErr := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, reqHeaders)
+		if fpErr != nil {
+			fp = nil
+		}
+		mimicMPT := false
+		if s.settingService != nil {
+			_, mimicMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
+		}
+		if !mimicMPT {
+			attemptSession := s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, nil)
+			sessionID := ""
+			if attemptSession != nil {
+				sessionID = attemptSession.OutboundSession
 			}
-			if !mimicMPT {
-				if uid := s.buildOAuthMetadataUserIDFromBody(ctx, account, fp, body); uid != "" {
-					normalizeOpts.injectMetadata = true
-					normalizeOpts.metadataUserID = uid
-				}
+			if uid := s.buildOAuthMetadataUserIDFromBodyWithSession(ctx, account, fp, body, sessionID); uid != "" {
+				normalizeOpts.injectMetadata = true
+				normalizeOpts.metadataUserID = uid
 			}
 		}
 	}
@@ -614,7 +649,16 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
 	fp *Fingerprint,
 	body []byte,
 ) string {
-	_ = ctx
+	return s.buildOAuthMetadataUserIDFromBodyWithSession(ctx, account, fp, body, "")
+}
+
+func (s *GatewayService) buildOAuthMetadataUserIDFromBodyWithSession(
+	ctx context.Context,
+	account *Account,
+	fp *Fingerprint,
+	body []byte,
+	sessionID string,
+) string {
 	if account == nil {
 		return ""
 	}
@@ -624,11 +668,22 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
 
 	userID := resolveAccountClaudeDeviceID(account, fp)
 
-	// 与 buildOAuthMetadataUserID 一致：用会话级稳定种子，避免整 body 哈希导致
-	// 每轮（甚至每个 token 变化）都重算出不同的 session_id。
-	clientDiscriminator := userID
-	seed := buildStableSessionSeed(account.ID, clientDiscriminator, extractFirstUserText(body))
-	sessionID := generateSessionUUID(seed)
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		if s != nil && s.identityService != nil {
+			clientKey := deriveClaudeOAuthClientSessionKey(nil, body, nil)
+			forceRotate := false
+			if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
+				forceRotate = true
+			}
+			sessionID = s.identityService.ResolveOutboundSessionID(ctx, account, clientKey, forceRotate).SessionID
+		} else {
+			// 无 identityService 时退回会话级稳定种子，避免整 body 哈希导致每轮都变化。
+			clientDiscriminator := userID
+			seed := buildStableSessionSeed(account.ID, clientDiscriminator, extractFirstUserText(body))
+			sessionID = generateSessionUUID(seed)
+		}
+	}
 
 	var uaVersion string
 	if fp != nil {

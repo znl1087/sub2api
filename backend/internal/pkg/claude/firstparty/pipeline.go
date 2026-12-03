@@ -172,6 +172,10 @@ func Apply(body []byte, opts Options) (Result, error) {
 	result.OneHour = HasLongTTL(out)
 	out = Reorder(out)
 	// 最后一步：对最终出站字节重算 `cch`（占位符在就写）。
+	// 避免原地改写调用方传入的原始 body 切片（防止 failover 复用原始 body 时被污染）。
+	if len(out) > 0 && len(body) > 0 && &out[0] == &body[0] {
+		out = append([]byte(nil), out...)
+	}
 	ApplyCCH(out)
 	result.Body = out
 	return result, nil
