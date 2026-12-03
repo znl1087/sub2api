@@ -284,7 +284,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				if s.settingService != nil {
 					_, mimicMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 				}
-				attemptSession, sessErr := s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, parsed)
+				attemptSession, sessErr := s.resolveClaudeOAuthAttemptSessionWithFingerprint(ctx, c, account, fp, body, parsed, false)
 				if sessErr != nil {
 					return nil, sessErr
 				}

@@ -612,3 +612,248 @@ func TestN1_VersionPromptStrictBillingHeaderBoundary(t *testing.T) {
 
 // Keep unused-time guard clean if helper tests expand.
 var _ = time.Second
+
+// ============================================================================
+// Round 4 Regressions · R3-1 (Pause at GetOutboundMessageAccount during retry),
+// R3-2 (In-Memory Legacy Observation + No Empty-Token Wildcard),
+// R3-4 (Affirmative Association for Cold MPT Requests with Raw SID)
+// ============================================================================
+
+type r4PreviousOwnerBarrierCache struct {
+	*hardeningIdentityCache
+	hookMu     sync.Mutex
+	beforeRead func()
+}
+
+func (c *r4PreviousOwnerBarrierCache) SetBeforeRead(fn func()) {
+	c.hookMu.Lock()
+	c.beforeRead = fn
+	c.hookMu.Unlock()
+}
+
+func (c *r4PreviousOwnerBarrierCache) GetOutboundMessageAccount(ctx context.Context, key string) (int64, bool, error) {
+	c.hookMu.Lock()
+	fn := c.beforeRead
+	c.beforeRead = nil
+	c.hookMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return c.hardeningIdentityCache.GetOutboundMessageAccount(ctx, key)
+}
+
+func TestR4_1_RetryAdvanceDuringGetOutboundMessageAccountAbortsBeforeSend(t *testing.T) {
+	const (
+		apiKey   = int64(5810)
+		previous = "msg_r4_svc_owned_by_b"
+		clientID = "31415926-5358-4793-8384-626433832788"
+	)
+
+	for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+		t.Run(strings.TrimPrefix(path, "/v1/"), func(t *testing.T) {
+			ctx := context.Background()
+			accA := newOAuthAccountWithVersion(5811, strings.Repeat("3a", 32), "r41-a", "2.1.332", nil)
+			accB := newOAuthAccountWithVersion(5812, strings.Repeat("3b", 32), "r41-b", "2.1.332", nil)
+			cache := &r4PreviousOwnerBarrierCache{hardeningIdentityCache: newHardeningIdentityCache()}
+			actor := NewIdentityService(cache)
+
+			inbound := FormatMetadataUserID(strings.Repeat("3b", 32), "r41-b", clientID, "2.1.332")
+			raw := []byte(fmt.Sprintf(
+				`{"model":"claude-opus-5-5","max_tokens":64,"metadata":{"user_id":%q},"messages":[{"role":"user","content":"q1"},{"role":"assistant","content":[{"type":"thinking","thinking":"test","signature":"old"},{"type":"text","text":"a1"}]},{"role":"user","content":"q2"}]}`,
+				inbound,
+			))
+			c, rec := newGinContextWithAPIKey(t, path, http.Header{
+				"User-Agent":                    {"claude-cli/2.1.332 (external, cli)"},
+				"X-Claude-Code-Session-Id":      {clientID},
+				"X-Claude-Code-Prev-Message-Id": {previous},
+			}, apiKey)
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef(raw), PlatformAnthropic)
+			require.NoError(t, err)
+
+			key := ExtractRawOAuthSessionIdentity(c, raw, parsed).ClientSessionKey
+			seed, err := actor.ResolveOutboundSessionID(ctx, accA, key, false)
+			require.NoError(t, err)
+			start, err := actor.ResolveOutboundSessionIDWithOptions(ctx, accB, key, OutboundSessionResolveOptions{
+				ExpectedAccountID:    accA.ID,
+				ExpectedGen:          seed.Gen,
+				ExpectedVersionToken: seed.VersionToken,
+			})
+			require.NoError(t, err)
+			require.Equal(t, int64(2), start.Gen)
+			actor.RecordOutboundMessageOwner(ctx, apiKey, previous, accB.ID)
+
+			isCount := strings.HasSuffix(path, "/count_tokens")
+			var advanced OutboundSessionResolution
+			upstream := &scriptedClaudeUpstream{
+				handler: func(idx int, req *http.Request, _ []byte) (*http.Response, error) {
+					if idx == 0 {
+						require.Equal(t, previous, getHeaderRaw(req.Header, "X-Claude-Code-Prev-Message-Id"))
+						cache.SetBeforeRead(func() {
+							a3, err := actor.ResolveOutboundSessionIDWithOptions(ctx, accA, key, OutboundSessionResolveOptions{
+								ExpectedAccountID:    accB.ID,
+								ExpectedGen:          start.Gen,
+								ExpectedVersionToken: start.VersionToken,
+							})
+							require.NoError(t, err)
+							require.Equal(t, int64(3), a3.Gen)
+							advanced, err = actor.ResolveOutboundSessionIDWithOptions(ctx, accB, key, OutboundSessionResolveOptions{
+								ExpectedAccountID:    accA.ID,
+								ExpectedGen:          a3.Gen,
+								ExpectedVersionToken: a3.VersionToken,
+							})
+							require.NoError(t, err)
+							require.Equal(t, int64(4), advanced.Gen)
+						})
+						return jsonResponse(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}`), nil
+					}
+					if isCount {
+						return jsonResponse(http.StatusOK, `{"input_tokens":21}`), nil
+					}
+					return makeJSONMessageResponse("msg_r4_should_not_send"), nil
+				},
+			}
+
+			gw := newTestGatewayServiceForHardening(t, cache, upstream, true, false)
+			gw.ObserveClaudeOAuthSessionBinding(ctx, c, raw, parsed)
+			if isCount {
+				err = gw.ForwardCountTokens(ctx, c, accB, parsed)
+			} else {
+				_, err = gw.Forward(ctx, c, accB, parsed)
+			}
+
+			require.Equal(t, int64(4), advanced.Gen)
+			require.NotEqual(t, start.SessionID, advanced.SessionID)
+			require.ErrorIs(t, err, ErrOutboundSessionConflict)
+			require.Len(t, upstream.requests, 1, "stale SID must never be sent after generation advances during retry request build")
+			if isCount {
+				require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			}
+		})
+	}
+}
+
+func TestR4_2_InMemoryLegacyObservationAndNoEmptyTokenWildcard(t *testing.T) {
+	store := map[string]*OutboundSessionBinding{
+		"legacy": {AccountID: 101, SessionID: "legacy-ascii-session"},
+	}
+	var mu sync.Mutex
+
+	before := GetOutboundSessionBindingInMemory(&mu, store, "legacy")
+	require.NotNil(t, before)
+	require.Equal(t, int64(1), before.Gen)
+	require.Equal(t, "legacy-ascii-session", before.SessionID)
+	require.True(t, IsValidOutboundVersionToken(before.VersionToken))
+
+	// Expire and recreate fresh A/gen1
+	delete(store, "legacy")
+	fresh, err := ResolveAndBindOutboundSessionInMemory(&mu, store, "legacy", 101, "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", OutboundSessionResolveOptions{ExpectedAbsent: true})
+	require.NoError(t, err)
+	require.NotEqual(t, before.VersionToken, fresh.VersionToken)
+
+	// Pre-expiry observed snapshot must conflict
+	_, err = ResolveAndBindOutboundSessionInMemory(&mu, store, "legacy", 102, "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444", OutboundSessionResolveOptions{
+		ExpectedAccountID:    before.AccountID,
+		ExpectedGen:          before.Gen,
+		ExpectedVersionToken: before.VersionToken,
+	})
+	require.ErrorIs(t, err, ErrOutboundSessionConflict)
+
+	// Empty ExpectedVersionToken against versioned binding must also conflict
+	_, err = ResolveAndBindOutboundSessionInMemory(&mu, store, "legacy", 102, "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444", OutboundSessionResolveOptions{
+		ExpectedAccountID: 101,
+		ExpectedGen:       1,
+	})
+	require.ErrorIs(t, err, ErrOutboundSessionConflict)
+}
+
+func TestR4_4_ColdUnverifiedSingleTurnMessagesRequiresAffirmativeAssociation(t *testing.T) {
+	const (
+		sid     = "31415926-5358-4793-8384-626433832799"
+		single  = `[{"role":"user","content":"short current turn"}]`
+		history = `[{"role":"user","content":"first"},{"role":"assistant","content":"answer"},{"role":"user","content":"second"}]`
+	)
+	ctx := context.Background()
+
+	cases := []struct {
+		name           string
+		configuredUUID string
+		configuredDev  string
+		headerOnly     bool
+	}{
+		{"known_account_uuid_no_inbound_uuid", "review-b", strings.Repeat("bb", 32), false},
+		{"both_accounts_missing_uuid_standard_metadata", "", strings.Repeat("bb", 32), false},
+		{"both_accounts_missing_uuid_header_only", "", strings.Repeat("bb", 32), true},
+		{"target_missing_both_uuid_and_device_id", "", "", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			accA := newOAuthAccountWithVersion(5910, strings.Repeat("aa", 32), "", "2.1.332", nil)
+			accB := newOAuthAccountWithVersion(5911, tc.configuredDev, tc.configuredUUID, "2.1.332", nil)
+			if tc.configuredDev == "" {
+				delete(accB.Extra, ClaudeDeviceIDExtraKey)
+			}
+			cache := newHardeningIdentityCache()
+			upstream := &scriptedClaudeUpstream{
+				handler: func(i int, _ *http.Request, _ []byte) (*http.Response, error) {
+					return makeJSONMessageResponse(fmt.Sprintf("msg_r44_cold_%d", i)), nil
+				},
+			}
+			gw := newTestGatewayServiceForHardening(t, cache, upstream, true, true)
+			// Verify case-insensitive hex device_id matching works on A while still rotating on B
+			inbound := FormatMetadataUserID(strings.Repeat("AA", 32), "", sid, "2.1.332")
+
+			send := func(acc *Account, messages string, omitMetadata bool) (string, string, int64) {
+				t.Helper()
+				metadata := ""
+				if !omitMetadata {
+					metadata = fmt.Sprintf(`"metadata":{"user_id":%q},`, inbound)
+				}
+				raw := []byte(fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":64,%s"messages":%s}`, metadata, messages))
+				c, _ := newGinContextWithAPIKey(t, "/v1/messages", http.Header{
+					"User-Agent":               {"claude-cli/2.1.332 (external, cli)"},
+					"X-Claude-Code-Session-Id": {sid},
+				}, 5912)
+				parsed, err := ParseGatewayRequest(NewRequestBodyRef(raw), PlatformAnthropic)
+				require.NoError(t, err)
+				gw.ObserveClaudeOAuthSessionBinding(ctx, c, raw, parsed)
+				_, err = gw.Forward(ctx, c, acc, parsed)
+				require.NoError(t, err)
+				idx := len(upstream.requests) - 1
+				return gjson.GetBytes(upstream.bodies[idx], "metadata.user_id").String(),
+					getHeaderRaw(upstream.requests[idx].Header, "X-Claude-Code-Session-Id"),
+					claudeOAuthAttemptSessionFrom(c).Gen
+			}
+
+			// 1. Cold 1-turn on A with matching device_id (case-insensitive) establishes A/gen1 passthrough
+			sentMeta, sentSID, firstGen := send(accA, single, false)
+			require.Equal(t, inbound, sentMeta)
+			require.Equal(t, sid, sentSID)
+			require.EqualValues(t, 1, firstGen)
+
+			// 2. Switch to B with history -> B/gen2 rotated
+			_, switchedSID, switchedGen := send(accB, history, false)
+			require.NotEqual(t, sid, switchedSID)
+			require.EqualValues(t, 2, switchedGen)
+
+			// 3. Lose Redis binding
+			cache.mu.Lock()
+			clear(cache.sessionBindings)
+			cache.mu.Unlock()
+
+			// 4. Cold 1-turn Messages to B MUST rotate (gen >= 2) and never forward A's raw SID or metadata
+			meta, header, gen := send(accB, single, tc.headerOnly)
+			require.Greater(t, gen, int64(1))
+			require.NotEqual(t, sid, header, "B must not reuse A's raw SID")
+			require.NotEqual(t, inbound, meta, "B must not forward A's raw metadata")
+
+			if tc.headerOnly {
+				followerMeta, followerHeader, followerGen := send(accB, history, false)
+				require.Greater(t, followerGen, int64(1))
+				require.NotEqual(t, sid, followerHeader, "cold header-only request must not re-enable raw passthrough for following history")
+				require.NotEqual(t, inbound, followerMeta)
+				require.Equal(t, header, followerHeader)
+			}
+		})
+	}
+}

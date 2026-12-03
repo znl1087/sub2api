@@ -94,14 +94,14 @@ func TestR2_3_InMemoryCASDelayedAConvergenceAndValidSwitchBack(t *testing.T) {
 
 	// Concurrent dual A/gen1 -> B switches converge to SAME B/gen2 with switched=true for both
 	rB1, err := ResolveAndBindOutboundSessionInMemory(&mu, store, "k1", 22, sidA1, sidB1, OutboundSessionResolveOptions{
-		ExpectedAccountID: 11, ExpectedGen: 1,
+		ExpectedAccountID: 11, ExpectedGen: 1, ExpectedVersionToken: r1.VersionToken,
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(2), rB1.Gen)
 	require.True(t, rB1.AccountSwitched)
 
 	rB2, err := ResolveAndBindOutboundSessionInMemory(&mu, store, "k1", 22, sidA1, sidB2, OutboundSessionResolveOptions{
-		ExpectedAccountID: 11, ExpectedGen: 1,
+		ExpectedAccountID: 11, ExpectedGen: 1, ExpectedVersionToken: r1.VersionToken,
 	})
 	require.NoError(t, err)
 	require.Equal(t, rB1.SessionID, rB2.SessionID)
@@ -110,7 +110,7 @@ func TestR2_3_InMemoryCASDelayedAConvergenceAndValidSwitchBack(t *testing.T) {
 
 	// Delayed A holding expected=A/gen1 is rejected without touching B/gen2
 	_, err = ResolveAndBindOutboundSessionInMemory(&mu, store, "k1", 11, sidA1, sidA3, OutboundSessionResolveOptions{
-		ExpectedAccountID: 11, ExpectedGen: 1,
+		ExpectedAccountID: 11, ExpectedGen: 1, ExpectedVersionToken: r1.VersionToken,
 	})
 	require.ErrorIs(t, err, ErrOutboundSessionConflict)
 	require.Equal(t, int64(22), store["k1"].AccountID)
@@ -118,7 +118,7 @@ func TestR2_3_InMemoryCASDelayedAConvergenceAndValidSwitchBack(t *testing.T) {
 
 	// Valid switch-back B/gen2 -> A after observing B/gen2 succeeds with A/gen3
 	rA3, err := ResolveAndBindOutboundSessionInMemory(&mu, store, "k1", 11, sidA1, sidA3, OutboundSessionResolveOptions{
-		ExpectedAccountID: 22, ExpectedGen: 2,
+		ExpectedAccountID: 22, ExpectedGen: 2, ExpectedVersionToken: rB1.VersionToken,
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(3), rA3.Gen)

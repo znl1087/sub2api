@@ -5,6 +5,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -239,6 +241,9 @@ func (r *handlerTestSettingRepo) GetMultiple(_ context.Context, _ []string) (map
 }
 func (r *handlerTestSettingRepo) GetAll(_ context.Context) (map[string]string, error) {
 	return map[string]string{}, nil
+}
+func (r *handlerTestSettingRepo) SetMultiple(_ context.Context, _ map[string]string) error {
+	return nil
 }
 
 type handlerTestUsageLogRepo struct {
@@ -1473,4 +1478,476 @@ func TestHandler_R3_6_ResponsesAnchorReadWriteFailClosed(t *testing.T) {
 
 	require.Equal(t, slots.accountIn.Load(), slots.accountOut.Load())
 	require.Equal(t, slots.userIn.Load(), slots.userOut.Load())
+}
+
+// ============================================================================
+// Round 4 Handler + Redis Regressions:
+//   - Blocker 1 (R3-1): Retry CAS after GetOutboundMessageAccount + ACL EVAL/EVALSHA denial
+//   - Blocker 4 (R3-4): Cold MPT affirmative association (standard metadata & header-only + follower)
+//   - Non-blocker: Repeated upstream message_start preserves anchored response ID
+// ============================================================================
+
+type handlerR4PreviousOwnerBarrier struct {
+	service.IdentityCache
+	mu         sync.Mutex
+	beforeRead func()
+}
+
+func (c *handlerR4PreviousOwnerBarrier) SetBeforeRead(fn func()) {
+	c.mu.Lock()
+	c.beforeRead = fn
+	c.mu.Unlock()
+}
+
+func (c *handlerR4PreviousOwnerBarrier) GetOutboundMessageAccount(ctx context.Context, key string) (int64, bool, error) {
+	c.mu.Lock()
+	fn := c.beforeRead
+	c.beforeRead = nil
+	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return c.IdentityCache.GetOutboundMessageAccount(ctx, key)
+}
+
+type handlerR4MPTSettingRepo struct{ handlerTestSettingRepo }
+
+func (r *handlerR4MPTSettingRepo) GetMultiple(context.Context, []string) (map[string]string, error) {
+	return map[string]string{service.SettingKeyEnableMetadataPassthrough: "true"}, nil
+}
+
+func (r *handlerR4MPTSettingRepo) GetAll(context.Context) (map[string]string, error) {
+	return map[string]string{service.SettingKeyEnableMetadataPassthrough: "true"}, nil
+}
+
+func buildHandlerR4WithCache(
+	t *testing.T,
+	group *service.Group,
+	account *service.Account,
+	slots *r2CountingConcurrencyCache,
+	identity service.IdentityCache,
+	settingRepo service.SettingRepository,
+	upstream service.HTTPUpstream,
+) *GatewayHandler {
+	t.Helper()
+	if slots == nil {
+		slots = &r2CountingConcurrencyCache{}
+	}
+	if settingRepo == nil {
+		settingRepo = &handlerTestSettingRepo{}
+	}
+	cfg := &config.Config{
+		RunMode: config.RunModeSimple,
+		Gateway: config.GatewayConfig{MaxLineSize: 10 * 1024 * 1024, MaxAccountSwitches: 3},
+	}
+	settingSvc := service.NewSettingService(settingRepo, cfg)
+	if stored, err := settingSvc.GetAllSettings(context.Background()); err == nil {
+		require.NoError(t, settingSvc.UpdateSettings(context.Background(), stored))
+		t.Cleanup(func() {
+			defSvc := service.NewSettingService(&handlerTestSettingRepo{}, cfg)
+			if def, err := defSvc.GetAllSettings(context.Background()); err == nil {
+				_ = defSvc.UpdateSettings(context.Background(), def)
+			}
+		})
+	}
+	sched := newHandlerTestSchedulerCache(account)
+	rateRepo := &handlerTestRateLimitAccountRepo{sched: sched}
+	conc := service.NewConcurrencyService(slots)
+	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+	gw := service.NewGatewayService(
+		rateRepo,
+		&groupMapRepo{fakeGroupRepo: &fakeGroupRepo{}, groups: map[int64]*service.Group{group.ID: group}},
+		&handlerTestUsageLogRepo{},
+		nil, nil, nil, nil, nil,
+		cfg, service.NewSchedulerSnapshotService(sched, nil, nil, nil, nil), conc, nil,
+		service.NewRateLimitService(rateRepo, nil, cfg, nil, nil), billing,
+		service.NewIdentityService(identity), upstream, &service.DeferredService{},
+		nil, nil, nil, nil,
+		settingSvc,
+		nil, nil, nil, nil, nil, nil, nil,
+	)
+	return &GatewayHandler{
+		gatewayService:      gw,
+		concurrencyHelper:   NewConcurrencyHelper(conc, SSEPingFormatClaude, 0),
+		billingCacheService: billing,
+		cfg:                 cfg,
+		maxAccountSwitches:  3,
+	}
+}
+
+func runHandlerR4RetryAdvanceDuringBuildSuite(t *testing.T, rdbFirst, rdbSecond *redis.Client) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+
+	endpoints := []struct {
+		name, path, success string
+		call                func(*GatewayHandler, *gin.Context)
+	}{
+		{"messages", "/v1/messages", `{"id":"msg_r4_second","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`, (*GatewayHandler).Messages},
+		{"count_tokens", "/v1/messages/count_tokens", `{"input_tokens":21}`, (*GatewayHandler).CountTokens},
+	}
+
+	for _, ep := range endpoints {
+		t.Run(ep.name, func(t *testing.T) {
+			ctx := context.Background()
+			actor := service.NewIdentityService(repository.NewIdentityCache(rdbSecond))
+			group := &service.Group{ID: 9930, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+			accA := newHandlerOAuthAccount(9931, group.ID, 1, strings.Repeat("3a", 32), "r4-build-a")
+			accB := newHandlerOAuthAccount(9932, group.ID, 2, strings.Repeat("3b", 32), "r4-build-b")
+			const apiKey = 9933
+			const previous = "msg_r4_h_owned_by_b"
+			clientSID := uuid.NewString()
+			inbound := service.FormatMetadataUserID(strings.Repeat("3b", 32), "r4-build-b", clientSID, "2.1.332")
+			raw := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":64,"metadata":{"user_id":%q},"messages":[{"role":"user","content":"q1"},{"role":"assistant","content":[{"type":"thinking","thinking":"test","signature":"old"},{"type":"text","text":"a1"}]},{"role":"user","content":"q2"}]}`, inbound)
+			c, rec := makeR2HandlerGinContext(group, ep.path, raw, apiKey)
+			c.Request.Header.Set("X-Claude-Code-Session-Id", clientSID)
+			c.Request.Header.Set("X-Claude-Code-Prev-Message-Id", previous)
+			key := service.ExtractRawOAuthSessionIdentity(c, []byte(raw), nil).ClientSessionKey
+
+			seed, err := actor.ResolveOutboundSessionID(ctx, accA, key, false)
+			require.NoError(t, err)
+			start, err := actor.ResolveOutboundSessionIDWithOptions(ctx, accB, key, service.OutboundSessionResolveOptions{
+				ExpectedAccountID:    accA.ID,
+				ExpectedGen:          seed.Gen,
+				ExpectedVersionToken: seed.VersionToken,
+			})
+			require.NoError(t, err)
+			require.EqualValues(t, 2, start.Gen)
+			actor.RecordOutboundMessageOwner(ctx, apiKey, previous, accB.ID)
+
+			cache := &handlerR4PreviousOwnerBarrier{IdentityCache: repository.NewIdentityCache(rdbFirst)}
+			var (
+				reqMu    sync.Mutex
+				requests []string
+				advanced service.OutboundSessionResolution
+			)
+			hook := r3UpstreamHook(func(req *http.Request) (*http.Response, error) {
+				reqMu.Lock()
+				requests = append(requests, req.Header.Get("X-Claude-Code-Session-Id"))
+				n := len(requests)
+				reqMu.Unlock()
+				if n == 1 {
+					require.Equal(t, previous, req.Header.Get("X-Claude-Code-Prev-Message-Id"))
+					cache.SetBeforeRead(func() {
+						bounce, err := actor.ResolveOutboundSessionIDWithOptions(ctx, accA, key, service.OutboundSessionResolveOptions{
+							ExpectedAccountID:    accB.ID,
+							ExpectedGen:          start.Gen,
+							ExpectedVersionToken: start.VersionToken,
+						})
+						require.NoError(t, err)
+						require.EqualValues(t, 3, bounce.Gen)
+						advanced, err = actor.ResolveOutboundSessionIDWithOptions(ctx, accB, key, service.OutboundSessionResolveOptions{
+							ExpectedAccountID:    accA.ID,
+							ExpectedGen:          bounce.Gen,
+							ExpectedVersionToken: bounce.VersionToken,
+						})
+						require.NoError(t, err)
+						require.EqualValues(t, 4, advanced.Gen)
+					})
+					return makeHandlerResp(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}`), nil
+				}
+				return makeHandlerResp(http.StatusOK, ep.success), nil
+			})
+			slots := &r2CountingConcurrencyCache{}
+			h := buildHandlerR4WithCache(t, group, accB, slots, cache, nil, hook)
+			ep.call(h, c)
+
+			require.EqualValues(t, 4, advanced.Gen, "second client must advance B/gen2 -> A/gen3 -> B/gen4 during GetOutboundMessageAccount")
+			require.NotEqual(t, start.SessionID, advanced.SessionID)
+			reqMu.Lock()
+			gotReqs := append([]string(nil), requests...)
+			reqMu.Unlock()
+			require.Len(t, gotReqs, 1, "retry must abort with 503 after generation advances during request building")
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			require.Equal(t, slots.accountIn.Load(), slots.accountOut.Load())
+			require.Equal(t, slots.userIn.Load(), slots.userOut.Load())
+		})
+	}
+}
+
+func runHandlerR4ColdMPTSuite(t *testing.T, rdbAdmin, rdbClient *redis.Client) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	actor := service.NewIdentityService(repository.NewIdentityCache(rdbAdmin))
+	group := &service.Group{ID: 9940, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+	accA := newHandlerOAuthAccount(9941, group.ID, 1, strings.Repeat("aa", 32), "")
+	const apiKey = 9949
+	const shortMsgs = `[{"role":"user","content":"short"}]`
+	const historyMsgs = `[{"role":"user","content":"first"},{"role":"assistant","content":"answer"},{"role":"user","content":"second"}]`
+
+	for _, tc := range []struct{ name, bUUID string }{
+		{"B_with_UUID", "review-b"},
+		{"B_without_UUID", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accB := newHandlerOAuthAccount(9942, group.ID, 2, strings.Repeat("bb", 32), tc.bUUID)
+			sid := uuid.NewString()
+			inbound := service.FormatMetadataUserID(strings.Repeat("aa", 32), "", sid, "2.1.332")
+
+			var (
+				wireMu       sync.Mutex
+				wireMetadata string
+				wireSID      string
+				calls        int
+			)
+			hook := r3UpstreamHook(func(req *http.Request) (*http.Response, error) {
+				wire, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				wireMu.Lock()
+				calls++
+				callNum := calls
+				wireMetadata = gjson.GetBytes(wire, "metadata.user_id").String()
+				wireSID = req.Header.Get("X-Claude-Code-Session-Id")
+				wireMu.Unlock()
+				if strings.HasSuffix(req.URL.Path, "/count_tokens") {
+					return makeHandlerResp(http.StatusOK, `{"input_tokens":21}`), nil
+				}
+				return makeHandlerResp(http.StatusOK, fmt.Sprintf(`{"id":"msg_r4_mpt_%d","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`, callNum)), nil
+			})
+			hA := buildHandlerR4WithCache(t, group, accA, nil, repository.NewIdentityCache(rdbClient), &handlerR4MPTSettingRepo{}, hook)
+			hB := buildHandlerR4WithCache(t, group, accB, nil, repository.NewIdentityCache(rdbClient), &handlerR4MPTSettingRepo{}, hook)
+
+			send := func(h *GatewayHandler, path, messages string, omitMetadata bool) (*service.OutboundSessionBinding, string, string) {
+				t.Helper()
+				metaField := ""
+				if !omitMetadata {
+					metaField = fmt.Sprintf(`"metadata":{"user_id":%q},`, inbound)
+				}
+				payload := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":64,%s"messages":%s}`, metaField, messages)
+				c, rec := makeR2HandlerGinContext(group, path, payload, apiKey)
+				c.Request.Header.Set("X-Claude-Code-Session-Id", sid)
+				if strings.HasSuffix(path, "/count_tokens") {
+					h.CountTokens(c)
+				} else {
+					h.Messages(c)
+				}
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				key := service.ExtractRawOAuthSessionIdentity(c, []byte(payload), nil).ClientSessionKey
+				observed, err := actor.ObserveOutboundSession(ctx, key)
+				require.NoError(t, err)
+				require.NotNil(t, observed)
+				wireMu.Lock()
+				gotMeta, gotSID := wireMetadata, wireSID
+				wireMu.Unlock()
+				return observed, gotMeta, gotSID
+			}
+
+			clearBinding := func() {
+				key := fmt.Sprintf("ak:%d|sess:%s", apiKey, sid)
+				hashed := sha256.Sum256([]byte("sub2api:claude-outbound-session:v1:" + key))
+				removed, err := rdbAdmin.Del(ctx, fmt.Sprintf("claude_outbound_session:%x", hashed)).Result()
+				require.NoError(t, err)
+				require.EqualValues(t, 1, removed)
+			}
+
+			// 1. Single-turn Messages on A (matching device_id, empty UUID) establishes A/gen1 passthrough
+			first, gotMeta, gotSID := send(hA, "/v1/messages", shortMsgs, false)
+			require.EqualValues(t, 1, first.Gen)
+			require.Equal(t, sid, gotSID)
+			require.Equal(t, inbound, gotMeta)
+
+			// 2. Switch to B on multi-turn history -> B/gen2 rotated
+			switched, _, gotSID := send(hB, "/v1/messages", historyMsgs, false)
+			require.Equal(t, accB.ID, switched.AccountID)
+			require.EqualValues(t, 2, switched.Gen)
+			require.NotEqual(t, sid, gotSID)
+			clearBinding()
+
+			// 3. Cold short CountTokens on B -> B/gen2 rotated, follower reuses B/gen2
+			counted, gotMeta, gotSID := send(hB, "/v1/messages/count_tokens", shortMsgs, false)
+			require.EqualValues(t, 2, counted.Gen)
+			require.Equal(t, counted.SessionID, gotSID)
+			require.NotEqual(t, sid, gotSID)
+			require.NotEqual(t, inbound, gotMeta)
+
+			follower, gotMeta, gotSID := send(hB, "/v1/messages", historyMsgs, false)
+			require.Equal(t, counted.VersionToken, follower.VersionToken)
+			require.Equal(t, counted.SessionID, gotSID)
+			require.NotEqual(t, inbound, gotMeta)
+			clearBinding()
+
+			// 4. Cold single-turn Messages with standard metadata on B -> B/gen2 rotated (no raw passthrough)
+			unverified, gotMeta, gotSID := send(hB, "/v1/messages", shortMsgs, false)
+			require.Greater(t, unverified.Gen, int64(1))
+			require.NotEqual(t, sid, gotSID)
+			require.NotEqual(t, inbound, gotMeta)
+			clearBinding()
+
+			// 5. Cold single-turn header-only Messages on B -> B/gen2 rotated, and transparent multi-turn follower stays rotated
+			hdrOnly, gotMeta, gotSID := send(hB, "/v1/messages", shortMsgs, true)
+			require.Greater(t, hdrOnly.Gen, int64(1))
+			require.NotEqual(t, sid, gotSID)
+			require.NotEqual(t, inbound, gotMeta)
+
+			hdrFollower, gotMeta, gotSID := send(hB, "/v1/messages", historyMsgs, false)
+			require.Equal(t, hdrOnly.VersionToken, hdrFollower.VersionToken)
+			require.Equal(t, hdrOnly.SessionID, gotSID)
+			require.NotEqual(t, sid, gotSID)
+			require.NotEqual(t, inbound, gotMeta)
+		})
+	}
+}
+
+func runHandlerR4RepeatedMessageStartSuite(t *testing.T, rdbAdmin, rdbClient *redis.Client) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	actor := service.NewIdentityService(repository.NewIdentityCache(rdbAdmin))
+	group := &service.Group{ID: 9920, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+	account := newHandlerOAuthAccount(9921, group.ID, 1, strings.Repeat("4b", 32), "r4-dup-start")
+	const apiKey = 9922
+
+	sse := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r4_start_one\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r4_start_two\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+	h := buildHandlerR4WithCache(t, group, account, nil, repository.NewIdentityCache(rdbClient), nil, r3UpstreamHook(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	}))
+
+	c, rec := makeR2HandlerGinContext(group, "/v1/responses", `{"model":"claude-opus-5-5","input":"sample","stream":true}`, apiKey)
+	c.Request.Header.Del("X-Claude-Code-Session-Id")
+	h.Responses(c)
+
+	var created, completed string
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		if payload, ok := strings.CutPrefix(line, "data: "); ok {
+			evt := gjson.Parse(payload)
+			switch evt.Get("type").String() {
+			case "response.created":
+				created = evt.Get("response.id").String()
+			case "response.completed":
+				completed = evt.Get("response.id").String()
+			}
+		}
+	}
+	require.Equal(t, "msg_r4_start_one", created)
+	require.Equal(t, "msg_r4_start_one", completed)
+	_, anchored, err := actor.LookupResponsesSessionAnchor(ctx, apiKey, created)
+	require.NoError(t, err)
+	require.True(t, anchored, "emitted anchored response ID must be persisted")
+}
+
+func TestHandler_R4_Miniredis_RetryBuildBarrierColdMPTAndRepeatedStart(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdbFirst := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	rdbSecond := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() {
+		_ = rdbFirst.Close()
+		_ = rdbSecond.Close()
+	})
+	t.Run("retry_advance_during_build", func(t *testing.T) {
+		runHandlerR4RetryAdvanceDuringBuildSuite(t, rdbFirst, rdbSecond)
+	})
+	t.Run("cold_mpt", func(t *testing.T) {
+		runHandlerR4ColdMPTSuite(t, rdbSecond, rdbFirst)
+	})
+	t.Run("repeated_message_start", func(t *testing.T) {
+		runHandlerR4RepeatedMessageStartSuite(t, rdbSecond, rdbFirst)
+	})
+}
+
+func TestHandler_R4_RealRedisSocket_RetryBuildBarrierACLEvalDenialColdMPTAndRepeatedStart(t *testing.T) {
+	socket := os.Getenv("PR5_R2_REDIS_SOCKET")
+	if socket == "" {
+		t.Skip("PR5_R2_REDIS_SOCKET not set; skipping real Redis socket verification")
+	}
+	rdbFirst := redis.NewClient(&redis.Options{Network: "unix", Addr: socket})
+	rdbSecond := redis.NewClient(&redis.Options{Network: "unix", Addr: socket})
+	t.Cleanup(func() {
+		_ = rdbFirst.Close()
+		_ = rdbSecond.Close()
+	})
+	require.NoError(t, rdbFirst.Ping(context.Background()).Err())
+	require.NoError(t, rdbSecond.Ping(context.Background()).Err())
+
+	t.Run("retry_advance_during_build", func(t *testing.T) {
+		runHandlerR4RetryAdvanceDuringBuildSuite(t, rdbFirst, rdbSecond)
+	})
+	t.Run("cold_mpt", func(t *testing.T) {
+		runHandlerR4ColdMPTSuite(t, rdbSecond, rdbFirst)
+	})
+	t.Run("repeated_message_start", func(t *testing.T) {
+		runHandlerR4RepeatedMessageStartSuite(t, rdbSecond, rdbFirst)
+	})
+
+	// Real Redis 6 ACL denial of EVAL/EVALSHA at retry CAS (after request build) MUST fail closed with 503 and 1 upstream call.
+	t.Run("acl_eval_denial_at_retry_cas", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		for _, ep := range []struct {
+			name, path string
+			call       func(*GatewayHandler, *gin.Context)
+		}{
+			{"messages", "/v1/messages", (*GatewayHandler).Messages},
+			{"count_tokens", "/v1/messages/count_tokens", (*GatewayHandler).CountTokens},
+		} {
+			t.Run(ep.name, func(t *testing.T) {
+				ctx := context.Background()
+				username := "r4retry_perm_" + ep.name
+				require.NoError(t, rdbSecond.Do(ctx, "ACL", "SETUSER", username, "reset", "on", ">local-test", "allcommands", "allkeys").Err())
+				aclClient := redis.NewClient(&redis.Options{Network: "unix", Addr: socket, Username: username, Password: "local-test"})
+				require.NoError(t, aclClient.Ping(ctx).Err())
+				t.Cleanup(func() {
+					_ = aclClient.Close()
+					_ = rdbSecond.Do(context.Background(), "ACL", "DELUSER", username).Err()
+				})
+				require.NoError(t, rdbSecond.ACLLogReset(ctx).Err())
+
+				group := &service.Group{ID: 9900, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+				accA := newHandlerOAuthAccount(9901, group.ID, 1, strings.Repeat("3a", 32), "r4-acl-a")
+				accB := newHandlerOAuthAccount(9902, group.ID, 2, strings.Repeat("3b", 32), "r4-acl-b")
+				actor := service.NewIdentityService(repository.NewIdentityCache(rdbSecond))
+				const raw = `{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"q1"},{"role":"assistant","content":[{"type":"thinking","thinking":"test","signature":"old"},{"type":"text","text":"a1"}]},{"role":"user","content":"q2"}]}`
+				c, rec := makeR2HandlerGinContext(group, ep.path, raw, 9903)
+				c.Request.Header.Set("X-Claude-Code-Session-Id", "r4-acl-outage-"+ep.name+"-"+uuid.NewString())
+				key := service.ExtractRawOAuthSessionIdentity(c, []byte(raw), nil).ClientSessionKey
+				seed, err := actor.ResolveOutboundSessionID(ctx, accA, key, false)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, seed.Gen)
+
+				var calls atomic.Int32
+				hook := r3UpstreamHook(func(req *http.Request) (*http.Response, error) {
+					if calls.Add(1) > 1 {
+						return makeHandlerResp(http.StatusOK, `{"input_tokens":21}`), nil
+					}
+					current, err := actor.ObserveOutboundSession(ctx, key)
+					require.NoError(t, err)
+					require.Equal(t, accB.ID, current.AccountID)
+					require.EqualValues(t, 2, current.Gen)
+					require.Equal(t, current.SessionID, req.Header.Get("X-Claude-Code-Session-Id"))
+					require.NoError(t, rdbSecond.Do(ctx, "ACL", "SETUSER", username, "-eval", "-evalsha").Err())
+					return makeHandlerResp(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}`), nil
+				})
+				slots := &r2CountingConcurrencyCache{}
+				h := buildHandlerR4WithCache(t, group, accB, slots, repository.NewIdentityCache(aclClient), nil, hook)
+				ep.call(h, c)
+
+				require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), "Session binding store unavailable")
+				require.Equal(t, int32(1), calls.Load())
+				entries, err := rdbSecond.ACLLog(ctx, 10).Result()
+				require.NoError(t, err)
+				require.Condition(t, func() bool {
+					for _, entry := range entries {
+						if entry.Username == username && entry.Reason == "command" && strings.HasPrefix(entry.Object, "eval") {
+							return true
+						}
+					}
+					return false
+				}, "Redis ACL must reject the retry CAS EVAL/EVALSHA command")
+				require.Equal(t, slots.accountIn.Load(), slots.accountOut.Load())
+				require.Equal(t, slots.userIn.Load(), slots.userOut.Load())
+			})
+		}
+	})
 }

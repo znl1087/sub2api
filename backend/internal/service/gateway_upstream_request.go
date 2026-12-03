@@ -116,7 +116,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		// 2. 始终解析并跟踪当前账号尝试的出站会话绑定（即使 enable_metadata_passthrough=true 也要跟踪，
 		//    确保 Redis 故障 fail-closed、以及跨号切号时强制阻断旧 SID / previous_message_id 泄漏）。
 		var sessErr error
-		attemptSession, sessErr = s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, nil)
+		attemptSession, sessErr = s.resolveClaudeOAuthAttemptSessionWithFingerprint(ctx, c, account, fpForDeviceID, body, nil, isCountTokensRequestContext(c))
 		if sessErr != nil {
 			return nil, nil, sessErr
 		}
@@ -347,6 +347,14 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// 放在所有 header 逻辑之后，确保配置值对同名头拥有最终决定权。
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
+
+	// 最终发包前代次 CAS 校验（R3-1）：在全部阻塞式请求构造（含 GetOutboundMessageAccount 归属查询）
+	// 完成后、紧邻上游 HTTP 发包前校验共享代次与 version_token，杜绝发送过时 SID。
+	if account.IsOAuth() && s.identityService != nil {
+		if err := s.revalidateClaudeOAuthAttemptSessionForDispatch(ctx, c, account, attemptSession); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	// === DEBUG: 打印上游转发请求（headers + body 摘要），与 CLIENT_ORIGINAL 对比 ===
 	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{

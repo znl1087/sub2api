@@ -596,7 +596,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 			ctFingerprint = fp
 		}
 		var sessErr error
-		ctAttemptSession, sessErr = s.resolveClaudeOAuthAttemptSessionWithKind(ctx, c, account, body, nil, true)
+		ctAttemptSession, sessErr = s.resolveClaudeOAuthAttemptSessionWithFingerprint(ctx, c, account, ctFingerprint, body, nil, true)
 		if sessErr != nil {
 			return nil, nil, sessErr
 		}
@@ -765,6 +765,14 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
+
+	// 最终发包前代次 CAS 校验（R3-1）：在全部阻塞式请求构造（含 GetOutboundMessageAccount 归属查询）
+	// 完成后、紧邻上游 HTTP 发包前校验共享代次与 version_token，杜绝发送过时 SID。
+	if account.IsOAuth() && s.identityService != nil {
+		if err := s.revalidateClaudeOAuthAttemptSessionForDispatch(ctx, c, account, ctAttemptSession); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	if c != nil && tokenType == "oauth" {
 		c.Set(claudeMimicDebugInfoKey, newClaudeMimicDebugLine(req, body, account, tokenType, mimicClaudeCode))

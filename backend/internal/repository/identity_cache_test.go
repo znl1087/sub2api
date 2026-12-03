@@ -308,15 +308,17 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 			close(ready)
 			<-proceed
 			_, delayedErr = svcA.ResolveOutboundSessionIDWithOptions(ctx, accA, conv, service.OutboundSessionResolveOptions{
-				ExpectedAccountID: observedA.AccountID,
-				ExpectedGen:       observedA.Gen,
+				ExpectedAccountID:    observedA.AccountID,
+				ExpectedGen:          observedA.Gen,
+				ExpectedVersionToken: observedA.VersionToken,
 			})
 		}()
 
 		<-ready
 		bRes, err := svcB.ResolveOutboundSessionIDWithOptions(ctx, accB, conv, service.OutboundSessionResolveOptions{
-			ExpectedAccountID: observedB.AccountID,
-			ExpectedGen:       observedB.Gen,
+			ExpectedAccountID:    observedB.AccountID,
+			ExpectedGen:          observedB.Gen,
+			ExpectedVersionToken: observedB.VersionToken,
 		})
 		require.NoError(t, err)
 		require.Equal(t, int64(2), bRes.Gen)
@@ -344,8 +346,9 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 		a1, err := svcA.ResolveOutboundSessionID(ctx, accA, conv, false)
 		require.NoError(t, err)
 		b2, err := svcB.ResolveOutboundSessionIDWithOptions(ctx, accB, conv, service.OutboundSessionResolveOptions{
-			ExpectedAccountID: accA.ID,
-			ExpectedGen:       a1.Gen,
+			ExpectedAccountID:    accA.ID,
+			ExpectedGen:          a1.Gen,
+			ExpectedVersionToken: a1.VersionToken,
 		})
 		require.NoError(t, err)
 		require.Equal(t, int64(2), b2.Gen)
@@ -356,8 +359,9 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 		require.Equal(t, int64(2), obsB.Gen)
 
 		a3, err := svcA.ResolveOutboundSessionIDWithOptions(ctx, accA, conv, service.OutboundSessionResolveOptions{
-			ExpectedAccountID: obsB.AccountID,
-			ExpectedGen:       obsB.Gen,
+			ExpectedAccountID:    obsB.AccountID,
+			ExpectedGen:          obsB.Gen,
+			ExpectedVersionToken: obsB.VersionToken,
 		})
 		require.NoError(t, err)
 		require.Equal(t, int64(3), a3.Gen)
@@ -386,8 +390,9 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 				ready <- struct{}{}
 				<-start
 				got[idx], errs[idx] = s.ResolveOutboundSessionIDWithOptions(ctx, accB, conv, service.OutboundSessionResolveOptions{
-					ExpectedAccountID: accA.ID,
-					ExpectedGen:       seed.Gen,
+					ExpectedAccountID:    accA.ID,
+					ExpectedGen:          seed.Gen,
+					ExpectedVersionToken: seed.VersionToken,
 				})
 			}()
 		}
@@ -409,19 +414,21 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 	// R2-3 (4): B->B retry succeeds when Redis is still at B/gen2, but returns ErrOutboundSessionConflict when Redis moved to B/gen4.
 	t.Run("R2_3_SameAccountBToBRetryValidatesSharedGen", func(t *testing.T) {
 		conv := "ak:1|sess:" + t.Name()
-		_, err := svcA.ResolveOutboundSessionID(ctx, accA, conv, false)
+		a1Seed, err := svcA.ResolveOutboundSessionID(ctx, accA, conv, false)
 		require.NoError(t, err)
 		b2, err := svcB.ResolveOutboundSessionIDWithOptions(ctx, accB, conv, service.OutboundSessionResolveOptions{
-			ExpectedAccountID: accA.ID,
-			ExpectedGen:       1,
+			ExpectedAccountID:    accA.ID,
+			ExpectedGen:          a1Seed.Gen,
+			ExpectedVersionToken: a1Seed.VersionToken,
 		})
 		require.NoError(t, err)
 		require.Equal(t, int64(2), b2.Gen)
 
 		// No external interference: B->B retry with expected=B/gen2 reuses exact same B/gen2!
 		b2Retry, err := svcB.ResolveOutboundSessionIDWithOptions(ctx, accB, conv, service.OutboundSessionResolveOptions{
-			ExpectedAccountID: accB.ID,
-			ExpectedGen:       2,
+			ExpectedAccountID:    accB.ID,
+			ExpectedGen:          b2.Gen,
+			ExpectedVersionToken: b2.VersionToken,
 		})
 		require.NoError(t, err)
 		require.Equal(t, b2.SessionID, b2Retry.SessionID)
@@ -430,14 +437,16 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 
 		// External requests advance binding: B/gen2 -> A/gen3 -> B/gen4
 		a3, err := svcA.ResolveOutboundSessionIDWithOptions(ctx, accA, conv, service.OutboundSessionResolveOptions{
-			ExpectedAccountID: accB.ID,
-			ExpectedGen:       2,
+			ExpectedAccountID:    accB.ID,
+			ExpectedGen:          b2.Gen,
+			ExpectedVersionToken: b2.VersionToken,
 		})
 		require.NoError(t, err)
 		require.Equal(t, int64(3), a3.Gen)
 		b4, err := svcB.ResolveOutboundSessionIDWithOptions(ctx, accB, conv, service.OutboundSessionResolveOptions{
-			ExpectedAccountID: accA.ID,
-			ExpectedGen:       3,
+			ExpectedAccountID:    accA.ID,
+			ExpectedGen:          a3.Gen,
+			ExpectedVersionToken: a3.VersionToken,
 		})
 		require.NoError(t, err)
 		require.Equal(t, int64(4), b4.Gen)
@@ -445,8 +454,9 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 
 		// Stale B->B retry expecting B/gen2 MUST fail with ErrOutboundSessionConflict!
 		_, staleErr := svcB.ResolveOutboundSessionIDWithOptions(ctx, accB, conv, service.OutboundSessionResolveOptions{
-			ExpectedAccountID: accB.ID,
-			ExpectedGen:       2,
+			ExpectedAccountID:    accB.ID,
+			ExpectedGen:          b2.Gen,
+			ExpectedVersionToken: b2.VersionToken,
 		})
 		require.ErrorIs(t, staleErr, service.ErrOutboundSessionConflict)
 	})
@@ -517,8 +527,9 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 
 		// Adjacent accHigh2 MUST be recognized as a DIFFERENT account and rotate to gen=2!
 		r2, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, accHigh2, sidB1, sidB2, service.OutboundSessionResolveOptions{
-			ExpectedAccountID: accHigh1,
-			ExpectedGen:       1,
+			ExpectedAccountID:    accHigh1,
+			ExpectedGen:          r1.Gen,
+			ExpectedVersionToken: r1.VersionToken,
 		}, time.Hour)
 		require.NoError(t, err)
 		require.Equal(t, sidB2, r2.SessionID)
@@ -866,16 +877,18 @@ func runOutboundSessionR3Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 			require.NotNil(t, before)
 			require.Equal(t, int64(9007199254740991), before.AccountID)
 			require.Equal(t, int64(1), before.Gen)
+			require.True(t, service.IsValidOutboundVersionToken(before.VersionToken), "observing legacy record must atomically assign version_token")
 
 			res, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 9007199254740991, sid2, sid3, service.OutboundSessionResolveOptions{
-				ExpectedAccountID: before.AccountID,
-				ExpectedGen:       before.Gen,
+				ExpectedAccountID:    before.AccountID,
+				ExpectedGen:          before.Gen,
+				ExpectedVersionToken: before.VersionToken,
 			}, renewTTL)
 			require.NoError(t, err)
 			require.Equal(t, sid1, res.SessionID)
 			require.Equal(t, int64(1), res.Gen)
 			require.False(t, res.AccountSwitched)
-			require.True(t, service.IsValidOutboundVersionToken(res.VersionToken))
+			require.Equal(t, before.VersionToken, res.VersionToken)
 
 			migrated, err := rdbA.Get(ctx, key).Result()
 			require.NoError(t, err)
@@ -883,6 +896,229 @@ func runOutboundSessionR3Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 			require.Contains(t, migrated, `"gen":"1"`)
 			require.Contains(t, migrated, `"version_token":"`+res.VersionToken+`"`)
 		})
+	})
+}
+
+func runOutboundSessionR4Suite(t *testing.T, rdbA, rdbB *redis.Client) {
+	t.Helper()
+	ctx := context.Background()
+	cacheA := NewIdentityCache(rdbA)
+	cacheB := NewIdentityCache(rdbB)
+
+	const (
+		sid1 = "11111111-1111-4111-8111-111111111111"
+		sid2 = "22222222-2222-4222-8222-222222222222"
+		sid3 = "33333333-3333-4333-8333-333333333333"
+		sid4 = "44444444-4444-4444-8444-444444444444"
+	)
+
+	// R3-2 (Round 4 Blocker 2): Atomic version_token assignment on observing legacy versionless record
+	// preserves original session_id and remaining TTL, and prevents pre-expiry observation from overwriting recreated A/gen1.
+	t.Run("R4_LegacyObservationAssignsVersionTokenPreservesTTLAndSurvivesExpiry", func(t *testing.T) {
+		scope := t.Name()
+		key := outboundSessionKey(scope)
+		const legacy = `{"account_id":101,"session_id":"legacy-ascii-session"}`
+		const initialTTL = 30 * time.Second
+		require.NoError(t, rdbA.Set(ctx, key, legacy, initialTTL).Err())
+
+		before, err := cacheA.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.NotNil(t, before)
+		require.Equal(t, int64(101), before.AccountID)
+		require.Equal(t, "legacy-ascii-session", before.SessionID)
+		require.Equal(t, int64(1), before.Gen)
+		require.True(t, service.IsValidOutboundVersionToken(before.VersionToken), "observing legacy versionless record must atomically assign version_token")
+
+		// Remaining TTL must NOT be extended by observation
+		pttl := rdbA.PTTL(ctx, key).Val()
+		require.Greater(t, pttl, time.Duration(0))
+		require.LessOrEqual(t, pttl, initialTTL)
+
+		// Stored JSON must now be canonical string-encoded JSON with same session_id and new version_token
+		migratedRaw, err := rdbA.Get(ctx, key).Result()
+		require.NoError(t, err)
+		require.Contains(t, migratedRaw, `"account_id":"101"`)
+		require.Contains(t, migratedRaw, `"gen":"1"`)
+		require.Contains(t, migratedRaw, `"session_id":"legacy-ascii-session"`)
+		require.Contains(t, migratedRaw, `"version_token":"`+before.VersionToken+`"`)
+
+		// Steady-state second read returns exact same version_token without rewriting
+		again, err := cacheB.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.Equal(t, before, again)
+
+		// Expire key and recreate A/gen1 with fresh session_id & version_token
+		require.NoError(t, rdbA.Del(ctx, key).Err())
+		recreated, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 101, sid2, sid3, service.OutboundSessionResolveOptions{ExpectedAbsent: true}, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), recreated.Gen)
+		require.NotEqual(t, before.SessionID, recreated.SessionID)
+		require.NotEqual(t, before.VersionToken, recreated.VersionToken)
+
+		// Delayed request using pre-expiry observed legacy snapshot MUST conflict and leave recreated A/gen1 intact
+		_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 102, sid3, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAccountID:    before.AccountID,
+			ExpectedGen:          before.Gen,
+			ExpectedVersionToken: before.VersionToken,
+		}, time.Minute)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+
+		current, err := cacheB.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.NotNil(t, current)
+		require.Equal(t, int64(101), current.AccountID)
+		require.Equal(t, int64(1), current.Gen)
+		require.Equal(t, recreated.SessionID, current.SessionID)
+		require.Equal(t, recreated.VersionToken, current.VersionToken)
+	})
+
+	// R3-2 (Round 4 Blocker 2): Empty ExpectedVersionToken MUST NEVER wildcard-match a versioned binding,
+	// while still allowing direct resolution of an unmigrated legacy versionless binding without prior observe.
+	t.Run("R4_EmptyExpectedVersionTokenNeverWildcardsVersionedBinding", func(t *testing.T) {
+		scope := t.Name()
+		created, err := cacheA.ResolveAndBindOutboundSession(ctx, scope, 101, sid1, sid2, service.OutboundSessionResolveOptions{ExpectedAbsent: true}, time.Minute)
+		require.NoError(t, err)
+		require.NotEmpty(t, created.VersionToken)
+
+		// Same-account CAS with empty ExpectedVersionToken against versioned record -> CONFLICT
+		_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 101, sid2, sid3, service.OutboundSessionResolveOptions{
+			ExpectedAccountID: 101,
+			ExpectedGen:       1,
+		}, time.Minute)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+
+		// Cross-account CAS with empty ExpectedVersionToken against versioned record -> CONFLICT
+		_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 102, sid2, sid3, service.OutboundSessionResolveOptions{
+			ExpectedAccountID: 101,
+			ExpectedGen:       1,
+		}, time.Minute)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+
+		// Switch properly to B/gen2 with valid version_token, then verify convergence also rejects empty ExpectedVersionToken
+		b2, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 102, sid2, sid3, service.OutboundSessionResolveOptions{
+			ExpectedAccountID:    101,
+			ExpectedGen:          1,
+			ExpectedVersionToken: created.VersionToken,
+		}, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), b2.Gen)
+
+		_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 102, sid2, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAccountID: 101,
+			ExpectedGen:       1,
+		}, time.Minute)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+
+		// Direct resolution of an UNMIGRATED legacy versionless record (without prior observe) with empty ExpectedVersionToken
+		// keeps existing session_id and upgrades to canonical string JSON + version_token.
+		legacyScope := t.Name() + "_unmigrated_legacy_direct"
+		legacyKey := outboundSessionKey(legacyScope)
+		require.NoError(t, rdbA.Set(ctx, legacyKey, `{"account_id":9007199254740991,"session_id":"legacy-direct-sid"}`, 30*time.Second).Err())
+		directRes, err := cacheA.ResolveAndBindOutboundSession(ctx, legacyScope, 9007199254740991, sid2, sid3, service.OutboundSessionResolveOptions{
+			ExpectedAccountID: 9007199254740991,
+			ExpectedGen:       1,
+		}, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, "legacy-direct-sid", directRes.SessionID)
+		require.Equal(t, int64(1), directRes.Gen)
+		require.False(t, directRes.AccountSwitched)
+		require.True(t, service.IsValidOutboundVersionToken(directRes.VersionToken))
+		rawAfter, err := rdbA.Get(ctx, legacyKey).Result()
+		require.NoError(t, err)
+		require.Contains(t, rawAfter, `"account_id":"9007199254740991"`)
+		require.Contains(t, rawAfter, `"gen":"1"`)
+		require.Contains(t, rawAfter, `"version_token":"`+directRes.VersionToken+`"`)
+	})
+
+	// Steady-state read of an already-versioned record does zero writes (leaves raw bytes & TTL untouched).
+	t.Run("R4_SteadyStateObserveVersionedRecordIsReadOnly", func(t *testing.T) {
+		scope := t.Name()
+		key := outboundSessionKey(scope)
+		raw := `{"account_id":"101","session_id":"` + sid1 + `","gen":"2","version_token":"fixed-v-tok","extra":{"k":[true,false,null,-0.5e+2]}}`
+		require.NoError(t, rdbA.Set(ctx, key, raw, 30*time.Second).Err())
+
+		got, err := cacheA.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Equal(t, int64(101), got.AccountID)
+		require.Equal(t, sid1, got.SessionID)
+		require.Equal(t, int64(2), got.Gen)
+		require.Equal(t, "fixed-v-tok", got.VersionToken)
+		require.Equal(t, raw, rdbA.Get(ctx, key).Val(), "steady-state read of versioned record must not rewrite Redis value")
+	})
+
+	// R3-3 (Round 4 Blocker 3): Strict RFC 8259 JSON validation parity between Go and Redis Lua across extra/nested fields.
+	t.Run("R4_StrictRFC8259MalformedJSONParityNeverRenews", func(t *testing.T) {
+		const shortTTL = 30 * time.Second
+		const renewTTL = 8 * time.Minute
+		deepNested := strings.Repeat("[", 70) + "1" + strings.Repeat("]", 70)
+
+		malformedCases := []struct {
+			name        string
+			raw         string
+			skipGoCheck bool
+		}{
+			{"unknown_nan", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":NaN}`, false},
+			{"unknown_nested_infinity", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":{"nested":[Infinity]}}`, false},
+			{"unknown_neg_infinity", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":-Infinity}`, false},
+			{"unknown_leading_zero", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":01}`, false},
+			{"unknown_neg_leading_zero", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":-01}`, false},
+			{"unknown_plus_sign", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":+1}`, false},
+			{"unknown_trailing_dot", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":1.}`, false},
+			{"unknown_leading_dot", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":.5}`, false},
+			{"unknown_incomplete_exp", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":1e+}`, false},
+			{"trailing_comma_object", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token",}`, false},
+			{"trailing_comma_array", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":[1,]}`, false},
+			{"unescaped_control_char", "{\"account_id\":\"101\",\"session_id\":\"old-sid\",\"gen\":\"1\",\"version_token\":\"old-token\",\"extra\":\"a\nb\"}", false},
+			{"invalid_escape_seq", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":"\x20"}`, false},
+			{"trailing_garbage", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token"}{}`, false},
+			{"excessive_nesting_depth", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":` + deepNested + `}`, true},
+		}
+
+		for _, tc := range malformedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if !tc.skipGoCheck {
+					var decoded service.OutboundSessionBinding
+					require.Error(t, json.Unmarshal([]byte(tc.raw), &decoded), "Go json.Unmarshal must reject %s", tc.name)
+				}
+				scope := t.Name()
+				key := outboundSessionKey(scope)
+
+				// 1. Observe returns nil without modifying or renewing the key
+				require.NoError(t, rdbA.Set(ctx, key, tc.raw, shortTTL).Err())
+				obs, err := cacheB.GetOutboundSessionBinding(ctx, scope)
+				require.NoError(t, err)
+				require.Nil(t, obs)
+				require.Equal(t, tc.raw, rdbA.Get(ctx, key).Val())
+				require.LessOrEqual(t, rdbA.PTTL(ctx, key).Val(), shortTTL)
+
+				// 2. Resolve with ExpectedAbsent=true replaces malformed value cleanly (NEVER EXPIREs original)
+				res, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 101, sid1, sid2, service.OutboundSessionResolveOptions{ExpectedAbsent: true}, renewTTL)
+				require.NoError(t, err)
+				require.Equal(t, sid2, res.SessionID)
+				require.True(t, res.AccountSwitched)
+				require.True(t, service.IsValidOutboundVersionToken(res.VersionToken))
+
+				current, err := rdbA.Get(ctx, key).Result()
+				require.NoError(t, err)
+				require.NotEqual(t, tc.raw, current, "malformed value must be replaced, never renewed with EXPIRE")
+				require.Greater(t, rdbA.PTTL(ctx, key).Val(), shortTTL)
+				var decoded service.OutboundSessionBinding
+				require.NoError(t, json.Unmarshal([]byte(current), &decoded))
+				require.Equal(t, res.SessionID, decoded.SessionID)
+				require.Equal(t, res.VersionToken, decoded.VersionToken)
+
+				// 3. Resolve with present expectation atomically DELetes corrupt value and returns Conflict
+				require.NoError(t, rdbA.Set(ctx, key, tc.raw, shortTTL).Err())
+				_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 101, sid3, sid4, service.OutboundSessionResolveOptions{
+					ExpectedAccountID:    101,
+					ExpectedGen:          1,
+					ExpectedVersionToken: "old-token",
+				}, renewTTL)
+				require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+				require.Equal(t, int64(0), rdbA.Exists(ctx, key).Val(), "corrupt key must be DELeted, never renewed")
+			})
+		}
 	})
 }
 
@@ -896,6 +1132,7 @@ func TestIdentityCache_R2_3_And_R2_4_Miniredis(t *testing.T) {
 	})
 	runOutboundSessionR2Suite(t, rdbA, rdbB)
 	runOutboundSessionR3Suite(t, rdbA, rdbB)
+	runOutboundSessionR4Suite(t, rdbA, rdbB)
 }
 
 func TestIdentityCache_R2_3_And_R2_4_RealRedisSocket(t *testing.T) {
@@ -912,4 +1149,5 @@ func TestIdentityCache_R2_3_And_R2_4_RealRedisSocket(t *testing.T) {
 	require.NoError(t, rdbA.Ping(context.Background()).Err())
 	runOutboundSessionR2Suite(t, rdbA, rdbB)
 	runOutboundSessionR3Suite(t, rdbA, rdbB)
+	runOutboundSessionR4Suite(t, rdbA, rdbB)
 }

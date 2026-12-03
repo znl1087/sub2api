@@ -703,7 +703,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	// processEvent handles a single parsed Anthropic SSE event.
-	recordedResponsesAnchor := false
+	anchoredResponseID := ""
 	var anchorWriteErr error
 	writeResponsesAnchorPersistenceFailure := func() {
 		const (
@@ -784,13 +784,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		// Convert to Responses events
 		events := apicompat.AnthropicEventToResponsesEvents(event, state)
 		// 必须在首次写出携带 response.id 的 SSE 事件（如 response.created）之前完成锚点持久化（R3-6）；
-		// 持久化失败时不置位 recordedResponsesAnchor、不转发该 response.created，直接写出 response.failed 并中止流。
-		if !recordedResponsesAnchor && state.ResponseID != "" {
+		// 持久化失败时不置位 anchoredResponseID、不转发该 response.created，直接写出 response.failed 并中止流。
+		if state.ResponseID != "" && state.ResponseID != anchoredResponseID {
 			if err := s.recordClaudeOAuthResponsesAnchorFromContext(c, state.ResponseID); err != nil {
 				anchorWriteErr = err
 				return
 			}
-			recordedResponsesAnchor = true
+			anchoredResponseID = state.ResponseID
 		}
 		for _, evt := range events {
 			payload, err := json.Marshal(evt)
@@ -836,13 +836,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if stream.clientDisconnected {
 			return resultWithUsage(), nil
 		}
-		if !recordedResponsesAnchor && state.ResponseID != "" {
+		if state.ResponseID != "" && state.ResponseID != anchoredResponseID {
 			if err := s.recordClaudeOAuthResponsesAnchorFromContext(c, state.ResponseID); err != nil {
 				anchorWriteErr = err
 				writeResponsesAnchorPersistenceFailure()
 				return nil, anchorWriteErr
 			}
-			recordedResponsesAnchor = true
+			anchoredResponseID = state.ResponseID
 		}
 		if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 {
 			for _, evt := range finalEvents {

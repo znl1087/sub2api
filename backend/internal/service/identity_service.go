@@ -512,7 +512,7 @@ func ResolveAndBindOutboundSessionInMemory(
 		defer mu.Unlock()
 	}
 
-	hasPresentExpectation := opts.ExpectedGen > 0 || opts.ExpectedVersionToken != ""
+	hasPresentExpectation := opts.ExpectedAccountID > 0 || opts.ExpectedGen > 0 || opts.ExpectedVersionToken != ""
 
 	coldStart := func(fromCorrupt bool) (*OutboundSessionResolution, error) {
 		if hasPresentExpectation {
@@ -595,7 +595,7 @@ func ResolveAndBindOutboundSessionInMemory(
 	if existing.AccountID == accountID && !opts.ForceRotate {
 		genMatch := opts.ExpectedGen == 0 || storedGen == opts.ExpectedGen
 		accMatch := opts.ExpectedAccountID == 0 || existing.AccountID == opts.ExpectedAccountID
-		verMatch := opts.ExpectedVersionToken == "" || storedVer == opts.ExpectedVersionToken
+		verMatch := storedVer == opts.ExpectedVersionToken
 		if !hasPresentExpectation || (genMatch && accMatch && verMatch) {
 			finalVer := ensureVersionToken()
 			return &OutboundSessionResolution{
@@ -606,13 +606,14 @@ func ResolveAndBindOutboundSessionInMemory(
 			}, nil
 		}
 		// 并发双请求同时执行跨账号切换 expectedAccount/expectedGen/expectedVer -> target 的收敛分支（R3-2）：
-		// 严格要求 prev_account_id != account_id，禁止同账号强制 B->B 轮换后过时重试误命中收敛分支！
+		// 严格要求 prev_account_id != account_id 且 prev_version_token == expectedVersionToken，
+		// 禁止同账号强制 B->B 轮换后过时重试或空 expectedVer 通配误命中收敛分支！
 		if existing.PrevAccountID > 0 && existing.PrevGen > 0 &&
 			existing.PrevAccountID != existing.AccountID &&
 			opts.ExpectedAccountID > 0 && opts.ExpectedGen > 0 &&
 			existing.PrevAccountID == opts.ExpectedAccountID &&
 			existing.PrevGen == opts.ExpectedGen &&
-			(opts.ExpectedVersionToken == "" || existing.PrevVersionToken == opts.ExpectedVersionToken) {
+			existing.PrevVersionToken == opts.ExpectedVersionToken {
 			finalVer := ensureVersionToken()
 			return &OutboundSessionResolution{
 				SessionID:       storedSID,
@@ -624,11 +625,11 @@ func ResolveAndBindOutboundSessionInMemory(
 		return nil, ErrOutboundSessionConflict
 	}
 
-	// 换号或显式 forceRotate：校验期望代次、账号与跨重建 version_token，拒绝迟到请求覆盖已生效的新绑定
+	// 换号或显式 forceRotate：校验期望代次、账号与跨重建 version_token，严禁空 expectedVer 通配匹配带版本记录
 	if hasPresentExpectation {
 		genMatch := opts.ExpectedGen == 0 || storedGen == opts.ExpectedGen
 		accMatch := opts.ExpectedAccountID == 0 || existing.AccountID == opts.ExpectedAccountID
-		verMatch := opts.ExpectedVersionToken == "" || storedVer == opts.ExpectedVersionToken
+		verMatch := storedVer == opts.ExpectedVersionToken
 		if !genMatch || !accMatch || !verMatch {
 			return nil, ErrOutboundSessionConflict
 		}
@@ -666,7 +667,8 @@ func ResolveAndBindOutboundSessionInMemory(
 	}, nil
 }
 
-// GetOutboundSessionBindingInMemory 从内存 map 读取绑定副本（与 Redis GET 语义等价）。
+// GetOutboundSessionBindingInMemory 从内存 map 读取绑定副本（与 Redis 观察 Lua 脚本语义等价）：
+// 若命中合法但缺少 version_token 的旧版记录，就地原子补齐 gen 与 version_token 并保持原 session_id 不变。
 func GetOutboundSessionBindingInMemory(mu *sync.Mutex, store map[string]*OutboundSessionBinding, sessionKey string) *OutboundSessionBinding {
 	if mu != nil {
 		mu.Lock()
@@ -686,8 +688,13 @@ func GetOutboundSessionBindingInMemory(mu *sync.Mutex, store map[string]*Outboun
 		b.PrevAccountID < 0 || b.PrevGen < 0 {
 		return nil
 	}
+	if b.Gen == 0 {
+		b.Gen = gen
+	}
+	if b.VersionToken == "" {
+		b.VersionToken = generateRandomUUID()
+	}
 	clone := *b
-	clone.Gen = gen
 	return &clone
 }
 

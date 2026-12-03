@@ -20,10 +20,11 @@ import (
 // 在单次 Forward / ForwardCountTokens 内部触发重试发包（如 400 签名/budget 重试、401 刷新重试、5xx 重试）前，
 // 必须调用 invalidateClaudeOAuthAttemptSessionForRetry 清除单次发包缓存并重新走共享 CAS 校验（R3-1）。
 const (
-	claudeOAuthAttemptSessionStateKey   = "claudeOAuthAttemptSessionState"
-	claudeOAuthInAttemptRetryKey        = "claudeOAuthInAttemptRetry"
-	claudeOAuthRawSessionIdentityKey    = "claudeOAuthRawSessionIdentity"
-	claudeOAuthRequestSessionTrackerKey = "claudeOAuthRequestSessionTracker"
+	claudeOAuthAttemptSessionStateKey        = "claudeOAuthAttemptSessionState"
+	claudeOAuthInAttemptRetryKey             = "claudeOAuthInAttemptRetry"
+	claudeOAuthBlockedAfterSessionResolveKey = "claudeOAuthBlockedAfterSessionResolve"
+	claudeOAuthRawSessionIdentityKey         = "claudeOAuthRawSessionIdentity"
+	claudeOAuthRequestSessionTrackerKey      = "claudeOAuthRequestSessionTracker"
 )
 
 // claudeOAuthRawSessionIdentity 是在任何协议转换（apicompat）或 body 改写（如关信封时 system 前移）
@@ -43,6 +44,7 @@ type claudeOAuthRawSessionIdentity struct {
 	HasMultiTurnOrHistory      bool
 	HasInboundPrevMsgID        bool
 	InboundAccountUUID         string
+	InboundDeviceID            string
 }
 
 // claudeOAuthRequestSessionTracker 跨同一次 HTTP 请求内的多次 failover 与内部重试持久保存，
@@ -85,11 +87,12 @@ func resetClaudeOAuthAttemptState(c *gin.Context) {
 	c.Set(toolNameRewriteKey, (*ToolNameRewrite)(nil))
 	c.Set(claudeOAuthAttemptSessionStateKey, (*claudeOAuthAttemptSessionState)(nil))
 	c.Set(claudeOAuthInAttemptRetryKey, false)
+	c.Set(claudeOAuthBlockedAfterSessionResolveKey, false)
 }
 
 // invalidateClaudeOAuthAttemptSessionForRetry 在单次 Forward / ForwardCountTokens 内部触发下一次
 // 重试发包（如 400 签名/budget 重试、401 刷新重试、5xx 重试）重建请求前，清除单次发包缓存，
-// 并标记本次为同账号内部重试，迫使 resolveClaudeOAuthAttemptSession 携带上次提交的
+// 并标记本次为同账号内部重试，迫使在全部阻塞式请求构造完成后、紧邻上游发包前携带上次提交的
 // (account, gen, version_token) 快照重新走共享 CAS 校验（R3-1）。
 func invalidateClaudeOAuthAttemptSessionForRetry(c *gin.Context) {
 	if c == nil {
@@ -97,6 +100,7 @@ func invalidateClaudeOAuthAttemptSessionForRetry(c *gin.Context) {
 	}
 	c.Set(claudeOAuthAttemptSessionStateKey, (*claudeOAuthAttemptSessionState)(nil))
 	c.Set(claudeOAuthInAttemptRetryKey, true)
+	c.Set(claudeOAuthBlockedAfterSessionResolveKey, false)
 }
 
 func isClaudeOAuthInAttemptRetry(c *gin.Context) bool {
@@ -109,6 +113,18 @@ func isClaudeOAuthInAttemptRetry(c *gin.Context) bool {
 	}
 	retry, ok := v.(bool)
 	return ok && retry
+}
+
+func isClaudeOAuthBlockedAfterSessionResolve(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	v, ok := c.Get(claudeOAuthBlockedAfterSessionResolveKey)
+	if !ok {
+		return false
+	}
+	blocked, ok := v.(bool)
+	return ok && blocked
 }
 
 func claudeOAuthAttemptSessionFrom(c *gin.Context) *claudeOAuthAttemptSessionState {
@@ -300,28 +316,56 @@ func isCountTokensRequestContext(c *gin.Context) bool {
 // 是否允许建立新的 gen=1 已验证直通绑定（R2-5 / R3-4）：
 //   - CountTokens 永远不得在缓存未命中时建立 gen=1 原始直通绑定（避免短 CountTokens 替后续多轮 Messages 恢复旧元数据）；
 //   - 含多轮历史、previous_response_id 或入站 previous_message_id 时一律禁止冷直通；
-//   - 严格校验 account_uuid 归属一致：入站携带非空 account_uuid 时必须等于当前账号 account_uuid；
-//     当入站携带标准 Claude 会话身份（标准 metadata.user_id 或 X-Claude-Code-Session-Id）但 account_uuid 为空、
-//     而当前账号已配置非空 account_uuid 时同样视为归属未验证，禁止建立 gen=1 直通绑定。
-func isEligibleForColdStartPassthrough(rawIdent *claudeOAuthRawSessionIdentity, account *Account, isCountTokens bool) bool {
+//   - 当入站请求携带原始 Claude 会话标识（标准 metadata.user_id 或 X-Claude-Code-Session-Id 头）时，
+//     必须与目标 OAuth 账号存在明确的正向归属关联（两个空 account_uuid 不构成归属关联）：
+//     1) 若目标账号或入站任一方带有非空 account_uuid，则必须双方均非空且精确相等；
+//     2) 若双方 account_uuid 均为空，则必须入站标准 metadata.user_id 携带的非空 device_id 与目标账号
+//     持久化/已配置 device_id（account.GetPersistedClaudeDeviceID / 指纹 ClientID）忽略大小写精确相等；
+//     3) 仅携带 X-Claude-Code-Session-Id 头而无标准 metadata.user_id 的冷请求不具备任何正向归属证据，
+//     一律拒绝冷直通并强制从 gen=2 轮换，防止后续多轮请求借此恢复旧原始元数据/旧 SID。
+func isEligibleForColdStartPassthrough(rawIdent *claudeOAuthRawSessionIdentity, account *Account, fp *Fingerprint, isCountTokens bool) bool {
 	if isCountTokens || rawIdent == nil {
 		return false
 	}
 	if rawIdent.HasMultiTurnOrHistory || rawIdent.HasInboundPrevMsgID {
 		return false
 	}
+	if !rawIdent.HasStandardMetadataUserID && !rawIdent.HasClaudeCodeSessionHeader {
+		return true
+	}
+
 	accountUUID := ""
 	if account != nil {
 		accountUUID = strings.TrimSpace(account.GetExtraString("account_uuid"))
 	}
-	if rawIdent.InboundAccountUUID != "" {
-		if rawIdent.InboundAccountUUID != accountUUID {
-			return false
-		}
-	} else if accountUUID != "" && (rawIdent.HasStandardMetadataUserID || rawIdent.HasClaudeCodeSessionHeader) {
+	inboundUUID := strings.TrimSpace(rawIdent.InboundAccountUUID)
+
+	// 1. 任一方带有非空 account_uuid：必须双方非空且精确匹配
+	if accountUUID != "" || inboundUUID != "" {
+		return accountUUID != "" && inboundUUID == accountUUID
+	}
+
+	// 2. 双方 account_uuid 均为空：仅在入站标准 metadata.user_id 的非空 device_id
+	//    与目标账号持久化 device_id 精确匹配（忽略大小写）时才构成正向归属关联；
+	//    纯 header-only（无标准 metadata.user_id）或目标账号无持久化 device_id 一律拒绝冷直通。
+	if !rawIdent.HasStandardMetadataUserID {
 		return false
 	}
-	return true
+	inboundDeviceID := strings.TrimSpace(rawIdent.InboundDeviceID)
+	if inboundDeviceID == "" {
+		return false
+	}
+	targetDeviceID := ""
+	if account != nil {
+		targetDeviceID = strings.TrimSpace(account.GetPersistedClaudeDeviceID())
+	}
+	if targetDeviceID == "" && fp != nil {
+		targetDeviceID = strings.TrimSpace(fp.ClientID)
+	}
+	if targetDeviceID == "" {
+		return false
+	}
+	return strings.EqualFold(inboundDeviceID, targetDeviceID)
 }
 
 // ExtractRawOAuthSessionIdentity 从原始未改写、未协议转换的入站请求统一提取会话标识与上下文。
@@ -393,6 +437,7 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 		if parsedUID := ParseMetadataUserID(rawUserID); parsedUID != nil {
 			ident.HasStandardMetadataUserID = true
 			ident.InboundAccountUUID = strings.TrimSpace(parsedUID.AccountUUID)
+			ident.InboundDeviceID = strings.TrimSpace(parsedUID.DeviceID)
 			if strings.TrimSpace(parsedUID.SessionID) != "" {
 				ident.ClientSessionKey = scope + "sess:" + strings.TrimSpace(parsedUID.SessionID)
 				ident.HasExplicitKey = true
@@ -605,6 +650,9 @@ func (s *GatewayService) isPreviousMessageIDAllowedForAccount(
 			apiKeyID = ident.APIKeyID
 		}
 	}
+	if c != nil {
+		c.Set(claudeOAuthBlockedAfterSessionResolveKey, true)
+	}
 	ownerAccountID, found, err := s.identityService.GetOutboundMessageOwner(ctx, apiKeyID, msgID)
 	if err != nil || !found {
 		return false
@@ -746,13 +794,25 @@ func (s *GatewayService) resolveClaudeOAuthAttemptSession(
 	body []byte,
 	parsed *ParsedRequest,
 ) (*claudeOAuthAttemptSessionState, error) {
-	return s.resolveClaudeOAuthAttemptSessionWithKind(ctx, c, account, body, parsed, isCountTokensRequestContext(c))
+	return s.resolveClaudeOAuthAttemptSessionWithFingerprint(ctx, c, account, nil, body, parsed, isCountTokensRequestContext(c))
 }
 
 func (s *GatewayService) resolveClaudeOAuthAttemptSessionWithKind(
 	ctx context.Context,
 	c *gin.Context,
 	account *Account,
+	body []byte,
+	parsed *ParsedRequest,
+	isCountTokens bool,
+) (*claudeOAuthAttemptSessionState, error) {
+	return s.resolveClaudeOAuthAttemptSessionWithFingerprint(ctx, c, account, nil, body, parsed, isCountTokens)
+}
+
+func (s *GatewayService) resolveClaudeOAuthAttemptSessionWithFingerprint(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	fp *Fingerprint,
 	body []byte,
 	parsed *ParsedRequest,
 	isCountTokens bool,
@@ -781,6 +841,21 @@ func (s *GatewayService) resolveClaudeOAuthAttemptSessionWithKind(
 	// handler failover 的 PrevAttemptedAccountID（如 A），本次内部重试仍是同一账号 B 的同代重验（forceRotate=false）。
 	isInAttemptSameAccountRetry := inAttemptRetry && tracker != nil &&
 		tracker.LastResolvedAccountID == account.ID && tracker.LastResolvedGen > 0
+
+	// 同账号内部重试且已记录本尝试的 (AccountID, SessionID, Gen, VersionToken) 时：
+	// 先使用已记录的会话状态完成全部阻塞式请求构造（含 GetOutboundMessageAccount 归属查询等），
+	// 严禁在此处提前消耗 CAS；由 buildUpstreamRequest / buildCountTokensRequest 末尾、紧邻上游
+	// httpUpstream.Do 前的 revalidateClaudeOAuthAttemptSessionForDispatch 统一执行最终共享代次 CAS（R3-1）。
+	if isInAttemptSameAccountRetry && tracker.LastResolvedSessionID != "" {
+		return &claudeOAuthAttemptSessionState{
+			AccountID:        account.ID,
+			ClientSessionKey: clientSessionKey,
+			OutboundSession:  tracker.LastResolvedSessionID,
+			Gen:              tracker.LastResolvedGen,
+			VersionToken:     tracker.LastResolvedVersionToken,
+			AccountSwitched:  tracker.LastResolvedSwitched || tracker.EverSwitchedInRequest,
+		}, nil
+	}
 
 	isSameAccountRetry := isInAttemptSameAccountRetry ||
 		(hasPrevFromCtx && prevAccountID == account.ID) ||
@@ -859,7 +934,7 @@ func (s *GatewayService) resolveClaudeOAuthAttemptSessionWithKind(
 		_, enableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
 	var initialGen int64 = 1
-	if enableMPT && !isEligibleForColdStartPassthrough(rawIdent, account, isCountTokens) {
+	if enableMPT && !isEligibleForColdStartPassthrough(rawIdent, account, fp, isCountTokens) {
 		initialGen = 2
 	}
 
@@ -918,6 +993,69 @@ func (s *GatewayService) resolveClaudeOAuthAttemptSessionWithKind(
 	if c != nil {
 		c.Set(claudeOAuthAttemptSessionStateKey, state)
 		c.Set(claudeOAuthInAttemptRetryKey, false)
+		c.Set(claudeOAuthBlockedAfterSessionResolveKey, false)
 	}
 	return state, nil
+}
+
+// revalidateClaudeOAuthAttemptSessionForDispatch 在全部阻塞式请求构造（包括 GetOutboundMessageAccount
+// 等共享缓存查表）完成后、紧邻上游 HTTP 发包前，对同账号内部重试或在获取绑定后发生过阻塞查表的尝试
+// 执行最终共享代次 CAS 校验（R3-1），彻底消除「CAS 通过后阻塞查表期间被外部推进而发出过时 SID」的时间窗。
+func (s *GatewayService) revalidateClaudeOAuthAttemptSessionForDispatch(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	attemptSession *claudeOAuthAttemptSessionState,
+) error {
+	inRetry := isClaudeOAuthInAttemptRetry(c)
+	blockedAfterResolve := isClaudeOAuthBlockedAfterSessionResolve(c)
+	if !inRetry && !blockedAfterResolve {
+		return nil
+	}
+	if account == nil || !account.IsOAuth() || s == nil || s.identityService == nil || attemptSession == nil {
+		if c != nil {
+			c.Set(claudeOAuthInAttemptRetryKey, false)
+			c.Set(claudeOAuthBlockedAfterSessionResolveKey, false)
+		}
+		return nil
+	}
+	if attemptSession.ClientSessionKey == "" {
+		if c != nil {
+			c.Set(claudeOAuthAttemptSessionStateKey, attemptSession)
+			c.Set(claudeOAuthInAttemptRetryKey, false)
+			c.Set(claudeOAuthBlockedAfterSessionResolveKey, false)
+		}
+		return nil
+	}
+
+	res, err := s.identityService.ResolveOutboundSessionIDWithOptions(ctx, account, attemptSession.ClientSessionKey, OutboundSessionResolveOptions{
+		ForceRotate:          false,
+		ExpectedAccountID:    attemptSession.AccountID,
+		ExpectedGen:          attemptSession.Gen,
+		ExpectedVersionToken: attemptSession.VersionToken,
+	})
+	if err != nil {
+		if c != nil {
+			c.Set(claudeOAuthAttemptSessionStateKey, (*claudeOAuthAttemptSessionState)(nil))
+			c.Set(claudeOAuthInAttemptRetryKey, false)
+			c.Set(claudeOAuthBlockedAfterSessionResolveKey, false)
+		}
+		return err
+	}
+	if res.SessionID != attemptSession.OutboundSession ||
+		res.Gen != attemptSession.Gen ||
+		res.VersionToken != attemptSession.VersionToken {
+		if c != nil {
+			c.Set(claudeOAuthAttemptSessionStateKey, (*claudeOAuthAttemptSessionState)(nil))
+			c.Set(claudeOAuthInAttemptRetryKey, false)
+			c.Set(claudeOAuthBlockedAfterSessionResolveKey, false)
+		}
+		return fmt.Errorf("%w: dispatch session binding state diverged", ErrOutboundSessionConflict)
+	}
+	if c != nil {
+		c.Set(claudeOAuthAttemptSessionStateKey, attemptSession)
+		c.Set(claudeOAuthInAttemptRetryKey, false)
+		c.Set(claudeOAuthBlockedAfterSessionResolveKey, false)
+	}
+	return nil
 }
