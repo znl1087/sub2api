@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -11,6 +12,10 @@ import (
 )
 
 // Verbatim legacy copies used only by equivalence tests.
+var (
+	legacyCCVersionInBillingRe                = regexp.MustCompile(`cc_version=\d+\.\d+\.\d+`)
+	legacyCCVersionWithFingerprintInBillingRe = regexp.MustCompile(`cc_version=\d+\.\d+\.\d+\.[0-9a-fA-F]{3}\b`)
+)
 
 func legacyBuildToolNameRewriteFromBody(body []byte) *ToolNameRewrite {
 	tools := gjson.GetBytes(body, "tools")
@@ -154,8 +159,8 @@ func legacySyncBillingHeaderVersion(body []byte, userAgent string) []byte {
 		if text.Exists() && text.Type == gjson.String &&
 			strings.HasPrefix(text.String(), "x-anthropic-billing-header") {
 			fingerprintedReplacement := replacement + "." + computeClaudeCodeFingerprint(body, version)
-			newText := ccVersionWithFingerprintInBillingRe.ReplaceAllString(text.String(), fingerprintedReplacement)
-			newText = ccVersionInBillingRe.ReplaceAllString(newText, replacement)
+			newText := legacyCCVersionWithFingerprintInBillingRe.ReplaceAllString(text.String(), fingerprintedReplacement)
+			newText = legacyCCVersionInBillingRe.ReplaceAllString(newText, replacement)
 			if newText != text.String() {
 				if updated, err := sjson.SetBytes(body, fmt.Sprintf("system.%d.text", idx), newText); err == nil {
 					body = updated

@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"strconv"
 	"strings"
 
@@ -472,10 +471,16 @@ func (s *GatewayService) buildOAuthMetadataUserIDWithSession(
 		if s != nil && s.identityService != nil {
 			clientKey := deriveClaudeOAuthClientSessionKey(nil, bodyBytes, parsed)
 			forceRotate := false
-			if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
+			if prevAcc, ok := PrevAttemptedAccountIDFromContext(ctx); ok {
+				forceRotate = prevAcc != 0 && prevAcc != account.ID
+			} else if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
 				forceRotate = true
 			}
-			sessionID = s.identityService.ResolveOutboundSessionID(ctx, account, clientKey, forceRotate).SessionID
+			if res, err := s.identityService.ResolveOutboundSessionID(ctx, account, clientKey, forceRotate); err == nil {
+				sessionID = res.SessionID
+			} else {
+				return ""
+			}
 		} else {
 			// session_id 用"会话级稳定种子"派生（账号 + 客户端区分因子 + 首条 user 文本）：
 			// 随对话在尾部追加 messages 时保持不变，贴近真实 CC 进程级稳定的 session_id。
@@ -574,9 +579,24 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	model string,
 	allowHistory bool,
 ) []byte {
+	out, _ := s.applyClaudeCodeOAuthMimicryToBodyWithErr(ctx, c, account, body, systemRaw, model, allowHistory)
+	return out
+}
+
+func (s *GatewayService) applyClaudeCodeOAuthMimicryToBodyWithErr(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	systemRaw any,
+	model string,
+	allowHistory bool,
+) ([]byte, error) {
 	if account == nil || !account.IsOAuth() || len(body) == 0 {
-		return body
+		return body, nil
 	}
+
+	body = stripBillingAttributionBlocksFromSystem(body)
 
 	systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
 	if systemPromptInjectionEnabled && !firstPartyEnvelopeEnabled() && !systemHasBillingAttributionBlock(body) {
@@ -587,11 +607,8 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	normalizeOpts := claudeOAuthNormalizeOptions{}
 
 	if s.identityService != nil {
-		var reqHeaders http.Header
-		if c != nil && c.Request != nil {
-			reqHeaders = c.Request.Header
-		}
-		fp, fpErr := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, reqHeaders)
+		// mimicry 路径不得将第三方客户端头写入账号级指纹缓存。
+		fp, fpErr := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, nil)
 		if fpErr != nil {
 			fp = nil
 		}
@@ -599,8 +616,11 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 		if s.settingService != nil {
 			_, mimicMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 		}
-		if !mimicMPT {
-			attemptSession := s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, nil)
+		attemptSession, sessErr := s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, nil)
+		if sessErr != nil {
+			return nil, sessErr
+		}
+		if mustRewriteClaudeOAuthSessionMetadata(mimicMPT, attemptSession) {
 			sessionID := ""
 			if attemptSession != nil {
 				sessionID = attemptSession.OutboundSession
@@ -633,7 +653,7 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	// 第一方信封：与 /v1/messages 主路径同源，放在最后一步。
 	body = s.applyClaudeFirstPartyEnvelope(ctx, c, account, body, model, allowHistory)
 
-	return body
+	return body, nil
 }
 
 // buildOAuthMetadataUserIDFromBody 是 buildOAuthMetadataUserID 的变体，
@@ -673,10 +693,16 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBodyWithSession(
 		if s != nil && s.identityService != nil {
 			clientKey := deriveClaudeOAuthClientSessionKey(nil, body, nil)
 			forceRotate := false
-			if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
+			if prevAcc, ok := PrevAttemptedAccountIDFromContext(ctx); ok {
+				forceRotate = prevAcc != 0 && prevAcc != account.ID
+			} else if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
 				forceRotate = true
 			}
-			sessionID = s.identityService.ResolveOutboundSessionID(ctx, account, clientKey, forceRotate).SessionID
+			if res, err := s.identityService.ResolveOutboundSessionID(ctx, account, clientKey, forceRotate); err == nil {
+				sessionID = res.SessionID
+			} else {
+				return ""
+			}
 		} else {
 			// 无 identityService 时退回会话级稳定种子，避免整 body 哈希导致每轮都变化。
 			clientDiscriminator := userID
@@ -1609,19 +1635,5 @@ func (s *GatewayService) claudeOAuthSystemPromptInjectionSettings(ctx context.Co
 // 为 Go-http-client，但 body 保留了完整的客户端特征。如果不识别这类请求而走 mimicry
 // 重写 system，会破坏 Anthropic prompt cache 的前缀一致性，导致 messages 级缓存永不命中。
 func systemHasBillingAttributionBlock(body []byte) bool {
-	system := gjson.GetBytes(body, "system")
-	if !system.IsArray() {
-		return false
-	}
-	found := false
-	system.ForEach(func(_, item gjson.Result) bool {
-		text := item.Get("text").String()
-		if strings.HasPrefix(text, claudeCodeBillingHeaderPrefix) &&
-			strings.Contains(text, claudeCodeEntrypointMarker) {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
+	return systemHasFirstPartyBillingAttributionBlock(body)
 }

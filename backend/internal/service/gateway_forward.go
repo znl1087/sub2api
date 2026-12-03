@@ -209,6 +209,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	body := parsed.Body.Bytes()
+	// 在任何 body 改写（含关信封时 system 前移或 mimicry 归一化）之前冻结原始会话标识与上下文，
+	// 保证与 count_tokens 共用同一入口与同一可信 IP 策略。
+	freezeRawOAuthSessionIdentity(c, body, parsed)
 	replaceBody := func(next []byte) error {
 		if err := parsed.ReplaceBody(next); err != nil {
 			return fmt.Errorf("rewrite request body: %w", err)
@@ -230,42 +233,26 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		})
 	}
 
-	// Claude Code 客户端判定：UA 匹配 claude-cli/* 且携带 metadata.user_id。
-	// 真正的 Claude Code 客户端自带完整的 system prompt、cache_control 断点和 header，
-	// 不需要代理做任何 body 级别的 mimicry；强行替换反而会破坏客户端的缓存策略
-	// （长 system prompt 被替换为 ~45 tokens 的短 prompt，低于 Anthropic 1024 token
-	// 最低缓存门槛，导致系统级缓存失效）。
-	//
-	// 对于非 Claude Code 的第三方客户端（opencode 等），仍然走完整 mimicry。
+	// 第一方 Claude Code 客户端统一分类：
+	//   - 严格校验 UA 括号白名单与 body billing block 的 cc_entrypoint 白名单及两者一致性；
+	//   - 第三方 harness / 非官方 agent-sdk（如 t3-code、orca、claude-desktop-3p、sdk-ts）
+	//     以及 UA/billing 入口矛盾的请求一律判 false，严禁被 billing block 重新拉回透传。
 	var clientUserAgent string
 	if c != nil {
 		clientUserAgent = c.GetHeader("User-Agent")
 	}
-	isClaudeCode := IsClaudeCodeClient(ctx) || isClaudeCodeClient(clientUserAgent, parsed.MetadataUserID)
-
-	// 补充判定：body 自带 billing attribution block 的一律按真客户端处理。
-	//
-	// 两个来源：
-	//   1. 上游 API 网关（如 new-api）转发真实 Claude Code 流量时 UA 会变成
-	//      Go-http-client，但 body 保留了完整特征。若仍走 mimicry 重写 system prompt，
-	//      会破坏 prompt cache 前缀匹配，messages 级缓存永远 miss。
-	//   2. UA 校验器只认官方 TUI 的 system prompt（"You are Claude Code, Anthropic's
-	//      official CLI…"），而 `claude -p` 是非交互入口、用的是 SDK 文案
-	//      （"You are a Claude agent, built on Anthropic's Claude Agent SDK."）+ agent
-	//      prompt，相似度过不了阈值。真 CLI 因此被判成第三方、被全量伪装：system 被
-	//      替换、cc_version 指纹被按 body 重算（真 CLI 是按归一化前的 prompt 算的）。
-	//      带 billing 块 = 一定是 CLI 自己签的，直接放行。
-	//
-	// 注意不能依赖 parsed.MetadataUserID：ReplaceBody 会刷新派生状态，判定发生在多次
-	// 改写之后，早先读到的值可能已被清空。
-	if !isClaudeCode {
-		isClaudeCode = systemHasBillingAttributionBlock(body)
-	}
+	isClaudeCode := isVerifiedFirstPartyClaudeCodeRequest(ctx, clientUserAgent, parsed.MetadataUserID, body)
 
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
 	if shouldMimicClaudeCode || (account.IsOAuth() && isClaudeCode) {
 		if shouldMimicClaudeCode {
+			// 若第三方 harness（如 t3-code / orca）携带第三方 billing attribution block，
+			// 先彻底剥离再由第一方信封或旧信封重建标准第一方 system，避免保留第三方 billing / system 形态。
+			if err := replaceBody(stripBillingAttributionBlocksFromSystem(body)); err != nil {
+				return nil, err
+			}
+
 			// 与 Parrot 对齐：OAuth 账号无条件重写 system（即使客户端已发了 Claude Code
 			// 风格的 system prompt）。原因：第三方工具（opencode 等）会发 "You are Claude
 			// Code..." system prompt 但缺少 billing attribution block，导致 Anthropic
@@ -273,11 +260,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			// Parrot 的 transform_request 从不检查客户端 system 内容，直接覆盖。
 			systemRaw, _ := parsed.SystemValue()
 			systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
-			// 客户端自己签了 billing 块（真 CLI / 上游网关转发）：保留它的 system 原样，
-			// 只由第一方信封补字段与重算 cch，重切 system 会破坏它的 prompt cache 前缀。
 			// 第一方信封开着时由它重切 system（四块形态），旧的三段 + 搬移只在
-			// 信封关闭或客户端已自带 billing 块时使用。
+			// 信封关闭时使用；Fable 5 同步走模型专用块配置避免被注入通用扩充段。
 			if systemPromptInjectionEnabled && !firstPartyEnvelopeEnabled() && !systemHasBillingAttributionBlock(body) {
+				systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(reqModel, systemPromptBlocks)
 				if err := replaceBody(rewriteSystemForNonClaudeCodeWithPromptBlocks(body, systemRaw, systemPrompt, systemPromptBlocks, account.ClaudeVersionProfile().Version)); err != nil {
 					return nil, err
 				}
@@ -288,21 +274,21 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				normalizeOpts.clientOS = c.Request.Header.Get("X-Stainless-OS")
 			}
 			if s.identityService != nil {
-				var reqHeaders http.Header
-				if c != nil && c.Request != nil {
-					reqHeaders = c.Request.Header
-				}
-				fp, fpErr := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, reqHeaders)
+				// mimicry 路径不得将第三方/非 CLI 客户端 UA 写入账号级指纹缓存。
+				fp, fpErr := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, nil)
 				if fpErr != nil {
 					fp = nil
 				}
-				// metadata 透传开启时跳过 metadata 注入
+				// 始终解析并跟踪本次账号尝试的会话绑定（即使 metadata 透传开启，也需感知跨号切换与 Redis fail-closed）。
 				mimicMPT := false
 				if s.settingService != nil {
 					_, mimicMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 				}
-				if !mimicMPT {
-					attemptSession := s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, parsed)
+				attemptSession, sessErr := s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, parsed)
+				if sessErr != nil {
+					return nil, sessErr
+				}
+				if mustRewriteClaudeOAuthSessionMetadata(mimicMPT, attemptSession) {
 					sessionID := ""
 					if attemptSession != nil {
 						sessionID = attemptSession.OutboundSession
@@ -343,8 +329,18 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			}
 		} else if account.IsOAuth() && isClaudeCode {
 			// 真 Claude Code 客户端 + API-key 认证：不重写 system，只补订阅通道必需而
-			// 客户端在 api-key 模式下不发的字段（safeguards、metadata.account_uuid）。
-			patched := patchOAuthClientAttributionForAPIKeyClient(body, account, c.GetHeader("X-Stainless-OS"))
+			// 客户端在 api-key 模式下不发的字段（metadata.account_uuid）。
+			// 当 enable_metadata_passthrough=true 时跳过半截 account_uuid 补丁（由 Stage B 统一按是否切号处理）。
+			passthroughMPT := false
+			if s.settingService != nil {
+				_, passthroughMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
+			}
+			var patched []byte
+			if passthroughMPT {
+				patched = reorderClaudeBodyKeys(body)
+			} else {
+				patched = patchOAuthClientAttributionForAPIKeyClient(body, account, c.GetHeader("X-Stainless-OS"))
+			}
 			// 指纹按最终 body 重算：上游若拿 body 复算，必须与 header 一致。
 			patched = refreshBillingAttributionFingerprint(patched)
 			if err := replaceBody(patched); err != nil {
@@ -428,8 +424,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 	}
 
-	// 解析 TLS 指纹 profile（同一请求生命周期内不变，避免重试循环中重复解析）
-	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
+	// 解析 TLS 指纹 profile（同一请求生命周期内不变，避免重试循环中重复解析；
+	// 真第一方 Claude Code 透传路径按当前客户端版本单一事实来源解析 TLS profile，避免与旧账号版本分裂）
+	passthroughClientVer := ""
+	if account.IsOAuth() && !shouldMimicClaudeCode && c != nil && c.Request != nil {
+		passthroughClientVer = resolveClaudeOAuthPassthroughClientVersion(c.Request.Header, body)
+	}
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfileForVersion(account, passthroughClientVer)
 
 	// 调试日志：记录即将转发的账号信息
 	logger.LegacyPrintf("service.gateway", "[Forward] Using account: ID=%d Name=%s Platform=%s Type=%s TLSFingerprint=%v Proxy=%s",

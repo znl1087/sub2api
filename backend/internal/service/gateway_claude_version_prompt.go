@@ -2,7 +2,6 @@ package service
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -21,8 +20,6 @@ import (
 
 // claudeVersionPromptBillingPrefix 标识 system[0] 的 billing 头块。
 const claudeVersionPromptBillingPrefix = "x-anthropic-billing-header"
-
-var billingSemverExtractRe = regexp.MustCompile(`cc_version=(\d+\.\d+\.\d+)`)
 
 // applyClaudeVersionSystemPrompt 用账号版本的快照覆盖 system 里的身份句与主 prompt。
 //
@@ -100,13 +97,11 @@ func applyClaudeVersionSystemPromptForVersion(body []byte, profile claude.Versio
 	billingEntrypoint := ""
 	if billingIdx >= 0 {
 		billingText := blocks[billingIdx].Get("text").String()
-		if m := billingSemverExtractRe.FindStringSubmatch(billingText); len(m) >= 2 {
-			if profileVersion != "" && m[1] != profileVersion {
+		if billingVer, ep, _, ok := extractBillingHeaderFieldsFromText(billingText); ok {
+			if billingVer != "" && profileVersion != "" && billingVer != profileVersion {
 				return body
 			}
-		}
-		if m := ccEntrypointInBillingRe.FindStringSubmatch(billingText); len(m) >= 2 {
-			billingEntrypoint = strings.TrimSpace(m[1])
+			billingEntrypoint = ep
 		}
 	}
 

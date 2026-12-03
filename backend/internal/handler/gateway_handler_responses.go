@@ -295,9 +295,13 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			forwardBody = h.gatewayService.ReplaceModelInBody(body, channelMapping.MappedModel)
 		}
 		var result *service.ForwardResult
+		prevAttemptedAccountID := fs.BeginAttempt(account.ID)
 		forwardCtx := requestCtx
 		if fs.SwitchCount > 0 {
 			forwardCtx = service.WithAccountSwitchCount(forwardCtx, fs.SwitchCount, h.metadataBridgeEnabled())
+		}
+		if prevAttemptedAccountID > 0 {
+			forwardCtx = service.WithPrevAttemptedAccountID(forwardCtx, prevAttemptedAccountID)
 		}
 		setActualUpstreamEndpoint(c, "")
 		if shouldUseAntigravityCompat(account) {
@@ -358,6 +362,12 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		if err != nil {
+			if errors.Is(err, service.ErrOutboundSessionUnavailable) {
+				if !c.Writer.Written() {
+					h.responsesErrorResponse(c, http.StatusServiceUnavailable, "server_error", "Session binding store unavailable, please retry")
+				}
+				return
+			}
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				// Can't failover if streaming content already sent

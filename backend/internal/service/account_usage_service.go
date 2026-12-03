@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -1825,18 +1826,38 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 		TLSProfile:  s.tlsFPProfileService.ResolveTLSProfile(account),
 	}
 
-	// 尝试获取缓存的 Fingerprint（包含 User-Agent 等信息）
+	// 仅在内存中清洗读到的 Fingerprint UA 用于当次探针请求；严禁直接调用 SetFingerprint
+	// 做整条 JSON 盲写回写（避免并发交错时回滚 IdentityService 刚回填的持久化 claude_device_id）。
+	// 若缓存缺失、非 claude-cli 产品名或版本不可解析，统一回退到账号绑定版本的标准 CLI UA。
+	probeFP := &Fingerprint{
+		UserAgent: sanitizeOAuthUsageProbeUserAgent("", account),
+	}
 	if s.identityCache != nil {
 		if fp, err := s.identityCache.GetFingerprint(ctx, account.ID); err == nil && fp != nil {
-			if sanitized, changed := sanitizeClaudeCLIUserAgent(fp.UserAgent); changed {
-				fp.UserAgent = sanitized
-				_ = s.identityCache.SetFingerprint(ctx, account.ID, fp)
-			}
-			opts.Fingerprint = fp
+			cloned := cloneFingerprint(fp)
+			cloned.UserAgent = sanitizeOAuthUsageProbeUserAgent(cloned.UserAgent, account)
+			probeFP = cloned
 		}
 	}
+	opts.Fingerprint = probeFP
 
 	return s.usageFetcher.FetchUsageWithOptions(ctx, opts)
+}
+
+// sanitizeOAuthUsageProbeUserAgent 仅在内存中将 /usage 探针 UA 归一化为合法第一方 CLI 形态：
+// 历史非 CLI 产品名、畸形或不可解析版本一律回退到账号绑定的标准 CLI UA，绝不发出原脏 UA。
+func sanitizeOAuthUsageProbeUserAgent(ua string, account *Account) string {
+	trimmed := strings.TrimSpace(ua)
+	if extractProduct(trimmed) == claudeCLIUserAgentProduct &&
+		isAcceptableFingerprintUserAgent(trimmed) &&
+		claudeCLIUAVersionPrefixRegex.MatchString(trimmed) {
+		sanitized, _ := sanitizeClaudeCLIUserAgent(trimmed)
+		return sanitized
+	}
+	if account != nil {
+		return account.ClaudeVersionProfile().UserAgent()
+	}
+	return claude.BuildVersionProfile(claude.EffectiveCLIVersion()).UserAgent()
 }
 
 // parseTime 尝试多种格式解析时间

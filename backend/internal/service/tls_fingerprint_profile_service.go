@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/model"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 )
@@ -175,18 +177,34 @@ func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profil
 //  2. 启用 + 绑定了 profile_id → 从缓存查找对应 profile
 //  3. 启用 + 未绑定或找不到 → 返回空 Profile（使用代码内置默认值）
 func (s *TLSFingerprintProfileService) ResolveTLSProfile(account *Account) *tlsfingerprint.Profile {
+	return s.ResolveTLSProfileForVersion(account, "")
+}
+
+// ResolveTLSProfileForVersion 根据 Account 配置与可选客户端版本解析运行时 TLS Profile：
+//   - 账号显式绑定 profile_id（>0 或 -1 随机）时尊重管理员显式配置；
+//   - 否则若传入真第一方透传客户端版本号 clientVersion，优先按 claude.BuildVersionProfile(clientVersion)
+//     解析（保持 UA / cc_version / betas / TLS 单一版本源，避免旧 accountProfile 错配）；
+//   - 其余路径（含 mimicry）沿用账号绑定版本 account.ClaudeVersionProfile()。
+func (s *TLSFingerprintProfileService) ResolveTLSProfileForVersion(account *Account, clientVersion string) *tlsfingerprint.Profile {
 	if account == nil || !account.IsTLSFingerprintEnabled() {
 		return nil
 	}
 	id := account.GetTLSFingerprintProfileID()
-	if id > 0 {
-		if p := s.GetProfileByID(id); p != nil {
-			return p
+	if s != nil {
+		if id > 0 {
+			if p := s.GetProfileByID(id); p != nil {
+				return p
+			}
+		}
+		if id == -1 {
+			// 随机选择一个 profile
+			if p := s.getRandomProfile(); p != nil {
+				return p
+			}
 		}
 	}
-	if id == -1 {
-		// 随机选择一个 profile
-		if p := s.getRandomProfile(); p != nil {
+	if ver := strings.TrimSpace(clientVersion); ver != "" {
+		if p := claude.BuildVersionProfile(ver).TLSProfile(); p != nil {
 			return p
 		}
 	}

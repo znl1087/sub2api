@@ -82,9 +82,9 @@ func NewClaudeCodeValidator() *ClaudeCodeValidator {
 //	        - anthropic-version header 检查
 //	        - metadata.user_id 格式验证
 func (v *ClaudeCodeValidator) Validate(r *http.Request, body map[string]any) bool {
-	// Step 1: User-Agent 检查
+	// Step 1: User-Agent 检查（严格第一方白名单，拒绝第三方 harness / 非官方 agent-sdk 后缀）
 	ua := r.Header.Get("User-Agent")
-	if !claudeCodeUAPattern.MatchString(ua) {
+	if !isFirstPartyClaudeCLIUserAgent(ua) {
 		return false
 	}
 
@@ -113,8 +113,8 @@ func (v *ClaudeCodeValidator) Validate(r *http.Request, body map[string]any) boo
 
 	// Step 4: messages 路径，进行严格验证
 
-	// 4.1 检查 system prompt 相似度
-	if !v.hasClaudeCodeSystemPrompt(body) {
+	// 4.1 检查 system prompt 相似度与第一方计费归因块一致性
+	if !v.hasClaudeCodeSystemPromptForUA(ua, body) {
 		return false
 	}
 
@@ -181,6 +181,10 @@ func isMaxTokensOneBody(body map[string]any) bool {
 // hasClaudeCodeSystemPrompt 检查请求是否包含 Claude Code 系统提示词
 // 使用字符串相似度匹配（Dice coefficient）
 func (v *ClaudeCodeValidator) hasClaudeCodeSystemPrompt(body map[string]any) bool {
+	return v.hasClaudeCodeSystemPromptForUA("", body)
+}
+
+func (v *ClaudeCodeValidator) hasClaudeCodeSystemPromptForUA(ua string, body map[string]any) bool {
 	if body == nil {
 		return false
 	}
@@ -194,6 +198,40 @@ func (v *ClaudeCodeValidator) hasClaudeCodeSystemPrompt(body map[string]any) boo
 	systemEntries, ok := body["system"].([]any)
 	if !ok {
 		return false
+	}
+
+	// 先检查是否存在第三方或与 UA 矛盾的 billing attribution block：
+	// 若存在非第一方白名单 cc_entrypoint（如 t3-code / orca / sdk-ts）或与 UA 入口矛盾，直接判 false，
+	// 严禁被其它块的高 Dice 相似度或安全监视器模板绕过。
+	uaEP, hasUAEP := parseFirstPartyClaudeCLIUAEntrypoint(ua)
+	hasFirstPartyBilling := false
+	for _, entry := range systemEntries {
+		entryMap, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		text, ok := entryMap["text"].(string)
+		if !ok || text == "" {
+			continue
+		}
+		_, ep, _, isBilling := extractBillingHeaderFieldsFromText(text)
+		if !isBilling {
+			continue
+		}
+		if ep == "" {
+			continue
+		}
+		if !isFirstPartyClaudeEntrypoint(ep) {
+			return false
+		}
+		if hasUAEP && uaEP != "" && uaEP != ep {
+			return false
+		}
+		hasFirstPartyBilling = true
+	}
+
+	if hasFirstPartyBilling {
+		return true
 	}
 
 	if isClaudeCodeSecurityMonitorPrompt(systemEntries) {
@@ -210,13 +248,6 @@ func (v *ClaudeCodeValidator) hasClaudeCodeSystemPrompt(body map[string]any) boo
 		text, ok := entryMap["text"].(string)
 		if !ok || text == "" {
 			continue
-		}
-
-		// 计费归因块识别（WHY 见 claudeCodeBillingHeaderPrefix 注释）。先于 Dice 检查，
-		// 大小写敏感：该块由 gateway_billing_block.go 固定小写生成。
-		if strings.HasPrefix(text, claudeCodeBillingHeaderPrefix) &&
-			strings.Contains(text, claudeCodeEntrypointMarker) {
-			return true
 		}
 
 		// 计算与所有模板的最佳相似度
@@ -360,9 +391,9 @@ func getBigrams(s string) map[string]int {
 	return bigrams
 }
 
-// ValidateUserAgent 仅验证 User-Agent（用于不需要解析请求体的场景）
+// ValidateUserAgent 仅验证 User-Agent（严格第一方白名单，拒绝第三方 harness / 非官方 agent-sdk）
 func (v *ClaudeCodeValidator) ValidateUserAgent(ua string) bool {
-	return claudeCodeUAPattern.MatchString(ua)
+	return isFirstPartyClaudeCLIUserAgent(ua)
 }
 
 // IncludesClaudeCodeSystemPrompt 检查请求体是否包含 Claude Code 系统提示词

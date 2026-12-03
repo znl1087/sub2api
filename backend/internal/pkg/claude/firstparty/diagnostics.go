@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // body 顶层 `diagnostics` 字段。
@@ -64,7 +65,37 @@ func PreviousMessageID(body []byte) string {
 //
 // `fallback` 是本会话上一条回复的 id，body 里没有可用 id 时用它。
 func ApplyDiagnostics(body []byte, fallback string) []byte {
-	if gjson.GetBytes(body, "diagnostics").Exists() {
+	return ApplyDiagnosticsWithOptions(body, fallback, false)
+}
+
+// ApplyDiagnosticsWithOptions 在 ApplyDiagnostics 基础上支持 suppressPrevious：
+// 当 suppressPrevious=true（如跨号切换/failover）时，强制清空/置空 diagnostics.previous_message_id，
+// 绝不沿用入站 body 已有 diagnostics 或从历史 assistant 消息/fallback header 回填旧账号 msg_id。
+func ApplyDiagnosticsWithOptions(body []byte, fallback string, suppressPrevious bool) []byte {
+	existing := gjson.GetBytes(body, "diagnostics")
+	if suppressPrevious {
+		if existing.Exists() {
+			if existing.IsObject() {
+				if prev := existing.Get("previous_message_id"); !prev.Exists() || prev.Type != gjson.Null {
+					if out, err := sjson.SetBytes(body, "diagnostics.previous_message_id", nil); err == nil {
+						return out
+					}
+				}
+				return body
+			}
+		}
+		raw, err := json.Marshal(map[string]any{"previous_message_id": nil})
+		if err != nil {
+			return body
+		}
+		out, err := setRaw(body, "diagnostics", raw)
+		if err != nil {
+			return body
+		}
+		return out
+	}
+
+	if existing.Exists() {
 		return body
 	}
 	previous := PreviousMessageID(body)

@@ -516,6 +516,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				accountReleaseFunc()
 			}
 			if err != nil {
+				if errors.Is(err, service.ErrOutboundSessionUnavailable) {
+					if !c.Writer.Written() {
+						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry", streamStarted)
+					}
+					return
+				}
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
@@ -910,9 +916,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 转发请求 - 根据账号平台分流
 			c.Set("parsed_request", attemptParsedReq)
 			var result *service.ForwardResult
+			prevAttemptedAccountID := fs.BeginAttempt(account.ID)
 			requestCtx := c.Request.Context()
 			if fs.SwitchCount > 0 {
 				requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
+			}
+			if prevAttemptedAccountID > 0 {
+				requestCtx = service.WithPrevAttemptedAccountID(requestCtx, prevAttemptedAccountID)
 			}
 			if fs.ForceCacheBilling {
 				requestCtx = service.WithForceCacheBilling(requestCtx)
@@ -1065,6 +1075,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						break
 					}
 					_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
+					return
+				}
+				if errors.Is(err, service.ErrOutboundSessionUnavailable) {
+					if !c.Writer.Written() {
+						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry", streamStarted)
+					}
 					return
 				}
 				var failoverErr *service.UpstreamFailoverError
@@ -2335,27 +2351,116 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
-	// 选择支持该模型的账号
-	account, err := h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)
-	if err != nil {
-		reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))
-		cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, parsedReq.Model, parsedReq.Model, service.PlatformAnthropic)
-		if !cls.ModelNotFound {
-			markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+	// 受限 failover 循环（复用 FailoverState 的账号排除集、同号重试与切换次数上限；
+	// 每轮基于原始未改写 body 构造请求并透传前一次真实发包账号 ID，保留 400 签名重试与不计费语义）。
+	fs := NewFailoverState(h.maxAccountSwitches, false)
+	for {
+		if failoverClientGone(c) {
+			return
 		}
-		h.errorResponse(c, cls.Status, cls.ErrType, cls.Message)
-		return
-	}
-	setOpsSelectedAccount(c, account.ID, account.Platform)
+		attemptParsedReq, err := parsedReq.CloneForBody(body)
+		if err != nil {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+			return
+		}
 
-	// 转发请求（不记录使用量）
-	if err := h.gatewayService.ForwardCountTokens(c.Request.Context(), c, account, parsedReq); err != nil {
-		reqLog.Error("gateway.count_tokens_forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-		// 错误响应已在 ForwardCountTokens 中处理
-		// 上游未服务该会话，立即释放选号时注册的会话槽（客户端可能已断开，用独立 ctx）
-		h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+		account, err := h.gatewayService.SelectAccountForModelWithExclusions(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model, fs.FailedAccountIDs)
+		if err != nil {
+			if failoverClientGone(c) {
+				reqLog.Info("gateway.count_tokens_select_account_aborted_client_disconnected", zap.Error(err))
+				return
+			}
+			if len(fs.FailedAccountIDs) == 0 {
+				reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))
+				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, parsedReq.Model, parsedReq.Model, service.PlatformAnthropic)
+				if !cls.ModelNotFound {
+					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+				}
+				h.errorResponse(c, cls.Status, cls.ErrType, cls.Message)
+				return
+			}
+			action := fs.HandleSelectionExhausted(c.Request.Context())
+			switch action {
+			case FailoverContinue:
+				continue
+			case FailoverCanceled:
+				failoverClientGone(c)
+				return
+			default:
+				h.handleCountTokensFailoverExhausted(c, fs.LastFailoverErr)
+				return
+			}
+		}
+		setOpsSelectedAccount(c, account.ID, account.Platform)
+
+		prevAttemptedAccountID := fs.BeginAttempt(account.ID)
+		forwardCtx := c.Request.Context()
+		if fs.SwitchCount > 0 {
+			forwardCtx = service.WithAccountSwitchCount(forwardCtx, fs.SwitchCount, h.metadataBridgeEnabled())
+		}
+		if prevAttemptedAccountID > 0 {
+			forwardCtx = service.WithPrevAttemptedAccountID(forwardCtx, prevAttemptedAccountID)
+		}
+
+		writerSizeBeforeForward := c.Writer.Size()
+		if err := h.gatewayService.ForwardCountTokens(forwardCtx, c, account, attemptParsedReq); err != nil {
+			var failoverErr *service.UpstreamFailoverError
+			if errors.As(err, &failoverErr) {
+				if c.Writer.Size() != writerSizeBeforeForward {
+					h.handleCountTokensFailoverExhausted(c, failoverErr)
+					return
+				}
+				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+				switch action {
+				case FailoverContinue:
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+					continue
+				case FailoverExhausted:
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+					h.handleCountTokensFailoverExhausted(c, fs.LastFailoverErr)
+					return
+				case FailoverCanceled:
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+					failoverClientGone(c)
+					return
+				}
+			}
+			if errors.Is(err, service.ErrOutboundSessionUnavailable) && !c.Writer.Written() {
+				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry")
+			}
+			reqLog.Error("gateway.count_tokens_forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			// 上游未服务该会话，立即释放选号时注册的会话槽（客户端可能已断开，用独立 ctx）
+			h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+			return
+		}
 		return
 	}
+}
+
+func (h *GatewayHandler) handleCountTokensFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError) {
+	if c == nil || c.Writer.Written() {
+		return
+	}
+	if lastErr != nil {
+		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
+		if lastErr.IsRequestScopedForbidden() {
+			service.SetOpsUpstreamError(c, lastErr.StatusCode, lastErr.ClientMessage, "")
+			h.errorResponse(c, lastErr.ClientStatusCode, "upstream_error", lastErr.ClientMessage)
+			return
+		}
+	}
+	statusCode := http.StatusBadGateway
+	if lastErr != nil && lastErr.StatusCode > 0 {
+		statusCode = lastErr.StatusCode
+	}
+	errMsg := "Upstream request failed"
+	switch statusCode {
+	case http.StatusTooManyRequests:
+		errMsg = "Rate limit exceeded"
+	case 529:
+		errMsg = "Service overloaded"
+	}
+	h.errorResponse(c, statusCode, "upstream_error", errMsg)
 }
 
 // InterceptType 表示请求拦截类型

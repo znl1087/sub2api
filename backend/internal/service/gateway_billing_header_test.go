@@ -154,7 +154,7 @@ func TestBuildOAuthRequest_BillingMatchesWireUserAgent(t *testing.T) {
 				}
 				require.NoError(t, err)
 				defer func() { require.NoError(t, req.Body.Close()) }()
-				wantUA := "claude-cli/2.9.0 (external, sdk-cli)"
+				wantUA := "claude-cli/2.1.81 (external, sdk-cli)"
 				if tc.mimic {
 					wantUA = claude.DefaultHeaders()["User-Agent"]
 				}
@@ -165,8 +165,9 @@ func TestBuildOAuthRequest_BillingMatchesWireUserAgent(t *testing.T) {
 					"cc_version="+version+"."+computeClaudeCodeFingerprint(wireBody, version)+";")
 				require.Contains(t, billingOut, "cc_entrypoint=sdk-cli;")
 				if !tc.mimic {
-					// Independently calculated with Node.js for the cached 2.9.0 UA.
-					require.Contains(t, billingOut, "cc_version=2.9.0.ac8;")
+					// Passthrough derives single-source version from the inbound verified billing block (2.1.81),
+					// never overridden by another client's cached Redis UA (2.9.0).
+					require.Contains(t, billingOut, "cc_version=2.1.81."+computeClaudeCodeFingerprint(wireBody, "2.1.81")+";")
 				}
 				actualBody, err := io.ReadAll(req.Body)
 				require.NoError(t, err)

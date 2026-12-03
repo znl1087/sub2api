@@ -35,6 +35,8 @@ func (s *GatewayService) ForwardAsChatCompletions(
 ) (*ForwardResult, error) {
 	startTime := time.Now()
 	resetClaudeOAuthAttemptState(c)
+	// 在任何 apicompat 协议转换剥离 metadata.user_id / prompt_cache_key 之前冻结原始入站会话标识。
+	freezeRawOAuthSessionIdentity(c, body, parsed)
 
 	// 1. Parse Chat Completions request
 	var ccReq apicompat.ChatCompletionsRequest
@@ -110,7 +112,10 @@ func (s *GatewayService) ForwardAsChatCompletions(
 
 	if shouldMimicClaudeCode {
 		allowHistory := s.settingService == nil || s.settingService.IsClaudeResponsesMessageCacheEnabled(ctx)
-		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
+		anthropicBody, err = s.applyClaudeCodeOAuthMimicryToBodyWithErr(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// 7. Enforce cache_control block limit

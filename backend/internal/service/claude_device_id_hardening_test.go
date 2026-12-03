@@ -81,47 +81,31 @@ func (c *hardeningIdentityCache) SetMaskedSessionID(_ context.Context, accountID
 	return nil
 }
 
-func (c *hardeningIdentityCache) GetOutboundSessionBinding(_ context.Context, sessionKey string) (*OutboundSessionBinding, error) {
+func (c *hardeningIdentityCache) ResolveAndBindOutboundSession(
+	_ context.Context,
+	sessionKey string,
+	accountID int64,
+	initialUUID string,
+	rotatedUUID string,
+	forceRotate bool,
+	_ time.Duration,
+) (*OutboundSessionResolution, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.sessionGetErr != nil {
 		return nil, c.sessionGetErr
 	}
-	b, ok := c.sessionBindings[sessionKey]
-	if !ok || b == nil {
-		return nil, nil
-	}
-	clone := *b
-	return &clone, nil
-}
-
-func (c *hardeningIdentityCache) SetOutboundSessionBinding(_ context.Context, sessionKey string, binding *OutboundSessionBinding, _ time.Duration) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.sessionSetErr != nil {
-		return c.sessionSetErr
+		return nil, c.sessionSetErr
 	}
-	clone := *binding
-	c.sessionBindings[sessionKey] = &clone
-	return nil
+	if c.sessionBindings == nil {
+		c.sessionBindings = make(map[string]*OutboundSessionBinding)
+	}
+	return ResolveAndBindOutboundSessionInMemory(nil, c.sessionBindings, sessionKey, accountID, initialUUID, rotatedUUID, forceRotate), nil
 }
 
 type hardeningIdentityNXCache struct {
 	*hardeningIdentityCache
-}
-
-func (c *hardeningIdentityNXCache) SetOutboundSessionBindingNX(_ context.Context, sessionKey string, binding *OutboundSessionBinding, _ time.Duration) (bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.sessionSetErr != nil {
-		return false, c.sessionSetErr
-	}
-	if existing, ok := c.sessionBindings[sessionKey]; ok && existing != nil {
-		return false, nil
-	}
-	clone := *binding
-	c.sessionBindings[sessionKey] = &clone
-	return true, nil
 }
 
 func (c *hardeningIdentityNXCache) SetFingerprintNX(_ context.Context, accountID int64, fp *Fingerprint) (bool, error) {
@@ -312,7 +296,8 @@ func TestRewriteUserID_EmptyAccountUUID_UnifiesDeviceIDAndMasksSession(t *testin
 	rawUserID := FormatMetadataUserID(clientDeviceID, clientAccountUUID, clientSessionID, "2.1.120")
 	body := []byte(`{"model":"claude-sonnet-4-6","metadata":{"user_id":` + strconvQuote(rawUserID) + `},"messages":[]}`)
 
-	// Without masking (explicitly disabled): device_id unified, foreign client account_uuid cleared to "", session_id deterministically rewritten.
+	// Without masking (explicitly disabled): device_id unified, foreign client account_uuid cleared to "",
+	// and cold-start outbound session_id uses a random UUID v4 bound to the account (never resurrecting deterministic A UUID after TTL expiry).
 	accountNoMask := &Account{
 		ID:       101,
 		Platform: PlatformAnthropic,
@@ -323,6 +308,8 @@ func TestRewriteUserID_EmptyAccountUUID_UnifiesDeviceIDAndMasksSession(t *testin
 	}
 	rewritten, err := svc.RewriteUserIDWithMasking(context.Background(), body, accountNoMask, "", accountDeviceID, "claude-cli/2.1.120 (external, cli)")
 	require.NoError(t, err)
+	rewritten2, err := svc.RewriteUserIDWithMasking(context.Background(), body, accountNoMask, "", accountDeviceID, "claude-cli/2.1.120 (external, cli)")
+	require.NoError(t, err)
 
 	gotUID := gjson.GetBytes(rewritten, "metadata.user_id").String()
 	parsed := ParseMetadataUserID(gotUID)
@@ -330,7 +317,8 @@ func TestRewriteUserID_EmptyAccountUUID_UnifiesDeviceIDAndMasksSession(t *testin
 	require.Equal(t, accountDeviceID, parsed.DeviceID)
 	require.Equal(t, "", parsed.AccountUUID, "empty account_uuid must not leak client's account_uuid")
 	require.NotEqual(t, clientSessionID, parsed.SessionID)
-	require.Equal(t, generateUUIDFromSeed("101::"+clientSessionID), parsed.SessionID)
+	require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`, parsed.SessionID)
+	require.Equal(t, gotUID, gjson.GetBytes(rewritten2, "metadata.user_id").String(), "same session on same account must stay stable")
 
 	// With masking enabled: session_id is replaced with a per-session random UUID v4
 	// (distinct from raw client session_id and stable on repeat turns) even when account_uuid is empty.

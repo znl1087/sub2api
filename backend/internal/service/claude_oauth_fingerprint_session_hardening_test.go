@@ -314,12 +314,13 @@ func TestP0R1_OutboundUAAndCCEntrypointStrictlyAligned_MessagesAndCountTokens(t 
 				req, wireBody, err = gw.buildCountTokensRequest(context.Background(), c, acc, rawBody, "tok", "oauth", "claude-fable-5-2", false)
 			}
 			require.NoError(t, err)
-			// Cache healed to sdk-cli, while this real interactive CLI outbound request keeps (external, cli) + cc_entrypoint=cli!
+			// Cache healed to sdk-cli, while this real interactive 2.1.332 CLI outbound request keeps
+			// its own 2.1.332 version + (external, cli) + cc_entrypoint=cli (never clobbered by Redis 2.1.334).
 			require.Equal(t, "claude-cli/2.1.334 (external, sdk-cli)", cache.fingerprints[59].UserAgent)
-			require.Equal(t, "claude-cli/2.1.334 (external, cli)", getHeaderRaw(req.Header, "User-Agent"))
+			require.Equal(t, "claude-cli/2.1.332 (external, cli)", getHeaderRaw(req.Header, "User-Agent"))
 			billing := gjson.GetBytes(wireBody, "system.0.text").String()
 			require.Contains(t, billing, "cc_entrypoint=cli;")
-			require.Contains(t, billing, "cc_version=2.1.334."+computeClaudeCodeFingerprint(wireBody, "2.1.334")+";")
+			require.Contains(t, billing, "cc_version=2.1.332."+computeClaudeCodeFingerprint(wireBody, "2.1.332")+";")
 		})
 	}
 }
@@ -734,6 +735,7 @@ func TestP0R3b_HeaderOnlySessionAndMimicryOpenAICompatRotateOnAccountSwitch(t *t
 		runMimic := func(acc *Account, messagesJSON string) (bodySID, hdrSID string) {
 			c, _ := newGinContextWithAPIKey(t, "/v1/chat/completions", http.Header{
 				"User-Agent":                    []string{"openai-python/1.50.0"},
+				"X-Session-Id":                  []string{"mimic-explicit-conv-1"},
 				"X-Claude-Code-Prev-Message-Id": []string{"msg_prev_old"},
 			}, 88)
 			inBody := []byte(`{"model":"claude-opus-5-5","system":"sys","messages":` + messagesJSON + `}`)
@@ -768,7 +770,7 @@ func TestP0R3b_HeaderOnlySessionAndMimicryOpenAICompatRotateOnAccountSwitch(t *t
 }
 
 func TestP0R3b_RedisFailureFallbackAndConcurrencyRaceSafety(t *testing.T) {
-	t.Run("redis_outage_degrades_safely_without_cross_account_reuse", func(t *testing.T) {
+	t.Run("redis_outage_fails_closed_without_stale_reuse_or_uncommitted_drift", func(t *testing.T) {
 		cache := newHardeningIdentityCache()
 		cache.sessionGetErr = errors.New("redis connection refused")
 		svc := NewIdentityService(cache)
@@ -776,21 +778,12 @@ func TestP0R3b_RedisFailureFallbackAndConcurrencyRaceSafety(t *testing.T) {
 		accB := newOAuthAccountWithVersion(502, strings.Repeat("52", 32), "", "2.1.332", nil)
 
 		clientKey := "ak:7|sess:raw-client-sid-1234"
-		resA1 := svc.ResolveOutboundSessionID(context.Background(), accA, clientKey, false)
-		resA2 := svc.ResolveOutboundSessionID(context.Background(), accA, clientKey, false)
-		resB := svc.ResolveOutboundSessionID(context.Background(), accB, clientKey, false)
-
-		require.Equal(t, resA1.SessionID, resA2.SessionID, "常规读失败应稳定降级为账号隔离确定性 UUID")
-		require.NotEqual(t, resA1.SessionID, resB.SessionID, "降级 UUID 绝不能跨账号共用")
-		require.NotEqual(t, "raw-client-sid-1234", resA1.SessionID)
-
-		// 同请求 failover 强制轮换在 Redis 故障时仍生成全新随机 UUID v4。
-		resFailover1 := svc.ResolveOutboundSessionID(context.Background(), accB, clientKey, true)
-		resFailover2 := svc.ResolveOutboundSessionID(context.Background(), accB, clientKey, true)
-		require.True(t, resFailover1.AccountSwitched)
-		require.Regexp(t, uuidv4Pattern, resFailover1.SessionID)
-		require.NotEqual(t, resB.SessionID, resFailover1.SessionID)
-		require.NotEqual(t, resFailover1.SessionID, resFailover2.SessionID)
+		_, errA := svc.ResolveOutboundSessionID(context.Background(), accA, clientKey, false)
+		require.ErrorIs(t, errA, ErrOutboundSessionUnavailable)
+		_, errB := svc.ResolveOutboundSessionID(context.Background(), accB, clientKey, false)
+		require.ErrorIs(t, errB, ErrOutboundSessionUnavailable)
+		_, errFailover := svc.ResolveOutboundSessionID(context.Background(), accB, clientKey, true)
+		require.ErrorIs(t, errFailover, ErrOutboundSessionUnavailable)
 	})
 
 	t.Run("concurrent_cold_start_same_session_converges_and_distinct_sessions_isolate", func(t *testing.T) {
@@ -801,22 +794,28 @@ func TestP0R3b_RedisFailureFallbackAndConcurrencyRaceSafety(t *testing.T) {
 
 		const workers = 16
 		sameResults := make([]string, workers)
+		sameErrs := make([]error, workers)
 		var wg sync.WaitGroup
 		wg.Add(workers)
 		for i := 0; i < workers; i++ {
 			go func(idx int) {
 				defer wg.Done()
-				res := svc.ResolveOutboundSessionID(context.Background(), accA, "ak:7|sess:shared-conv", false)
+				res, err := svc.ResolveOutboundSessionID(context.Background(), accA, "ak:7|sess:shared-conv", false)
 				sameResults[idx] = res.SessionID
+				sameErrs[idx] = err
 			}(i)
 		}
 		wg.Wait()
+		for i := 0; i < workers; i++ {
+			require.NoError(t, sameErrs[i])
+		}
 		for i := 1; i < workers; i++ {
 			require.Equal(t, sameResults[0], sameResults[i], "同会话并发冷启动必须收敛为单一 UUID")
 		}
 
 		// 并发多会话在同账号上必须得到互不相同的 UUID。
 		distinctResults := make([]string, workers)
+		distinctErrs := make([]error, workers)
 		wg.Add(workers)
 		for i := 0; i < workers; i++ {
 			go func(idx int) {
@@ -825,13 +824,15 @@ func TestP0R3b_RedisFailureFallbackAndConcurrencyRaceSafety(t *testing.T) {
 				if idx%2 == 1 {
 					acc = accB
 				}
-				res := svc.ResolveOutboundSessionID(context.Background(), acc, fmt.Sprintf("ak:%d|sess:conv-%d", idx+1, idx), false)
+				res, err := svc.ResolveOutboundSessionID(context.Background(), acc, fmt.Sprintf("ak:%d|sess:conv-%d", idx+1, idx), false)
 				distinctResults[idx] = res.SessionID
+				distinctErrs[idx] = err
 			}(i)
 		}
 		wg.Wait()
 		seen := make(map[string]struct{}, workers)
-		for _, sid := range distinctResults {
+		for i, sid := range distinctResults {
+			require.NoError(t, distinctErrs[i])
 			require.Regexp(t, uuidv4Pattern, sid)
 			seen[sid] = struct{}{}
 		}

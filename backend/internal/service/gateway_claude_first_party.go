@@ -113,10 +113,10 @@ func (s *GatewayService) applyClaudeFirstPartyEnvelope(
 	}
 	if c != nil && c.Request != nil {
 		switched := isClaudeOAuthAccountSwitched(ctx, c, nil)
-		if !switched {
+		if switched {
+			opts.SuppressPreviousMessageID = true
+		} else {
 			opts.PreviousMessageID = firstPartyPreviousMessageID(c.Request.Header)
-		}
-		if sw, ok := AccountSwitchCountFromContext(ctx); !ok || sw <= 0 {
 			opts.PromptID = strings.TrimSpace(c.GetHeader("X-Claude-Code-Prompt-Id"))
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 )
 
 type stubIdentityCache struct {
+	mu              sync.Mutex
 	fingerprint     *Fingerprint
 	setCalls        int
 	lastSet         *Fingerprint
@@ -43,25 +45,21 @@ func (s *stubIdentityCache) SetMaskedSessionID(_ context.Context, _ int64, _ str
 	return nil
 }
 
-func (s *stubIdentityCache) GetOutboundSessionBinding(_ context.Context, sessionKey string) (*OutboundSessionBinding, error) {
-	if s.sessionBindings == nil {
-		return nil, nil
-	}
-	b, ok := s.sessionBindings[sessionKey]
-	if !ok || b == nil {
-		return nil, nil
-	}
-	clone := *b
-	return &clone, nil
-}
-
-func (s *stubIdentityCache) SetOutboundSessionBinding(_ context.Context, sessionKey string, binding *OutboundSessionBinding, _ time.Duration) error {
+func (s *stubIdentityCache) ResolveAndBindOutboundSession(
+	_ context.Context,
+	sessionKey string,
+	accountID int64,
+	initialUUID string,
+	rotatedUUID string,
+	forceRotate bool,
+	_ time.Duration,
+) (*OutboundSessionResolution, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.sessionBindings == nil {
 		s.sessionBindings = make(map[string]*OutboundSessionBinding)
 	}
-	clone := *binding
-	s.sessionBindings[sessionKey] = &clone
-	return nil
+	return ResolveAndBindOutboundSessionInMemory(nil, s.sessionBindings, sessionKey, accountID, initialUUID, rotatedUUID, forceRotate), nil
 }
 
 func headersWithUA(ua string) http.Header {

@@ -33,7 +33,7 @@ import (
 // 并附带任意 metadata.user_id 字符串，从而绕过 mimicry。必须通过 ParseMetadataUserID
 // 验证格式才能确认是真正的 Claude Code 客户端。
 func isClaudeCodeClient(userAgent string, metadataUserID string) bool {
-	if !claudeCliUserAgentRe.MatchString(userAgent) {
+	if !isFirstPartyClaudeCLIUserAgent(userAgent) {
 		return false
 	}
 	return ParseMetadataUserID(metadataUserID) != nil

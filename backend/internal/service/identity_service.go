@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -230,19 +231,25 @@ func cloneFingerprint(fp *Fingerprint) *Fingerprint {
 	return &clone
 }
 
-// OutboundSessionBinding 记录单个客户端会话当前绑定的上游账号与出站 Claude session UUID。
+// OutboundSessionBinding 记录单个客户端会话当前绑定的上游账号、出站 Claude session UUID 与单调代次。
 // 按客户端会话键独立存储，保证同一账号下不同用户/不同会话绝不合流；
-// 一旦检测到账号切换（含 A->B 与 A->B->A），立即覆盖为全新随机 UUID v4。
+// 一旦检测到账号切换（含 A->B 与 A->B->A），原子递增代次并覆盖为全新随机 UUID v4。
 type OutboundSessionBinding struct {
 	AccountID int64  `json:"account_id"`
 	SessionID string `json:"session_id"`
+	Gen       int64  `json:"gen,omitempty"`
 }
 
 // OutboundSessionResolution 表示本次出站 session_id 解析结果。
 type OutboundSessionResolution struct {
 	SessionID       string
+	Gen             int64
 	AccountSwitched bool
 }
+
+// ErrOutboundSessionUnavailable 表示共享出站会话绑定存储（Redis）不可用，
+// 调用方必须 fail-closed（返回可重试错误，绝不静默复用旧确定性 UUID 或发出未落库漂移 UUID）。
+var ErrOutboundSessionUnavailable = errors.New("outbound session binding store unavailable")
 
 const outboundSessionBindingTTL = 24 * time.Hour
 
@@ -254,23 +261,96 @@ type IdentityCache interface {
 	GetMaskedSessionID(ctx context.Context, accountID int64) (string, error)
 	// SetMaskedSessionID 设置固定的会话ID（旧账号级接口，已由按会话隔离的 OutboundSessionBinding 取代）
 	SetMaskedSessionID(ctx context.Context, accountID int64, sessionID string) error
-	// GetOutboundSessionBinding 读取单个客户端会话当前绑定的上游账号与出站 session_id。
-	// 未命中时返回 (nil, nil)；仅在缓存/网络故障时返回非 nil error。
-	GetOutboundSessionBinding(ctx context.Context, sessionKey string) (*OutboundSessionBinding, error)
-	// SetOutboundSessionBinding 写入/续期单个客户端会话与 (accountID, sessionID) 的绑定。
-	SetOutboundSessionBinding(ctx context.Context, sessionKey string, binding *OutboundSessionBinding, ttl time.Duration) error
+	// ResolveAndBindOutboundSession 用单条原子操作（生产环境为单条 Redis Lua 脚本）完成：
+	//   - 不存在 → 写入 {account_id, session_id: initialUUID|rotatedUUID, gen: 1} + EX ttl；
+	//   - 存在且 account_id == targetAccountID 且 !forceRotate → 仅 EXPIRE 续期，绝不覆写 JSON；
+	//   - 存在且（account_id != targetAccountID 或 forceRotate）→ 原子写入 {account_id, rotatedUUID, gen+1} + EX ttl。
+	ResolveAndBindOutboundSession(
+		ctx context.Context,
+		sessionKey string,
+		accountID int64,
+		initialUUID string,
+		rotatedUUID string,
+		forceRotate bool,
+		ttl time.Duration,
+	) (*OutboundSessionResolution, error)
+}
+
+// ResolveAndBindOutboundSessionInMemory 实现与 Redis Lua 严格等价的互斥原子状态机，
+// 供 s.cache == nil（纯内存单测场景）及内存测试 mock 共用。
+func ResolveAndBindOutboundSessionInMemory(
+	mu *sync.Mutex,
+	store map[string]*OutboundSessionBinding,
+	sessionKey string,
+	accountID int64,
+	initialUUID string,
+	rotatedUUID string,
+	forceRotate bool,
+) *OutboundSessionResolution {
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	existing := store[sessionKey]
+	if existing == nil {
+		sid := initialUUID
+		switched := false
+		if forceRotate {
+			sid = rotatedUUID
+			switched = true
+		}
+		store[sessionKey] = &OutboundSessionBinding{
+			AccountID: accountID,
+			SessionID: sid,
+			Gen:       1,
+		}
+		return &OutboundSessionResolution{
+			SessionID:       sid,
+			Gen:             1,
+			AccountSwitched: switched,
+		}
+	}
+
+	storedGen := existing.Gen
+	if storedGen <= 0 {
+		storedGen = 1
+	}
+	storedSID := strings.TrimSpace(existing.SessionID)
+	if existing.AccountID == accountID && storedSID != "" && !forceRotate {
+		// 仅续期语义，不覆写现有 JSON 绑定。
+		return &OutboundSessionResolution{
+			SessionID:       storedSID,
+			Gen:             storedGen,
+			AccountSwitched: false,
+		}
+	}
+
+	nextGen := storedGen + 1
+	nextSID := rotatedUUID
+	if nextSID == "" || nextSID == storedSID {
+		if initialUUID != "" && initialUUID != storedSID {
+			nextSID = initialUUID
+		} else {
+			nextSID = generateRandomUUID()
+		}
+	}
+	switched := forceRotate || (existing.AccountID != 0 && existing.AccountID != accountID)
+	store[sessionKey] = &OutboundSessionBinding{
+		AccountID: accountID,
+		SessionID: nextSID,
+		Gen:       nextGen,
+	}
+	return &OutboundSessionResolution{
+		SessionID:       nextSID,
+		Gen:             nextGen,
+		AccountSwitched: switched,
+	}
 }
 
 // fingerprintNXCache is an optional extension implemented by Redis IdentityCache
 // to support atomic cold-start SET NX across multiple instances.
 type fingerprintNXCache interface {
 	SetFingerprintNX(ctx context.Context, accountID int64, fp *Fingerprint) (bool, error)
-}
-
-// outboundSessionBindingNXCache is an optional extension implemented by Redis IdentityCache
-// to support atomic cold-start SET NX for per-conversation outbound session bindings.
-type outboundSessionBindingNXCache interface {
-	SetOutboundSessionBindingNX(ctx context.Context, sessionKey string, binding *OutboundSessionBinding, ttl time.Duration) (bool, error)
 }
 
 // ClaudeDeviceIDStore persists and reads the canonical per-account Claude device_id
@@ -284,15 +364,19 @@ const identityFlightTimeout = 10 * time.Second
 
 // IdentityService 管理OAuth账号的请求身份指纹
 type IdentityService struct {
-	cache         IdentityCache
-	deviceIDStore ClaudeDeviceIDStore
-	fpFlight      singleflight.Group
-	sessionFlight singleflight.Group
+	cache           IdentityCache
+	deviceIDStore   ClaudeDeviceIDStore
+	fpFlight        singleflight.Group
+	localSessionsMu sync.Mutex
+	localSessions   map[string]*OutboundSessionBinding
 }
 
 // NewIdentityService 创建新的IdentityService
 func NewIdentityService(cache IdentityCache) *IdentityService {
-	return &IdentityService{cache: cache}
+	return &IdentityService{
+		cache:         cache,
+		localSessions: make(map[string]*OutboundSessionBinding),
+	}
 }
 
 // SetDeviceIDStore injects the durable Postgres store for per-account Claude device_id.
@@ -901,266 +985,104 @@ func hashOutboundSessionKey(clientSessionKey string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// ResolveOutboundSessionID 按客户端会话边界解析并持久化当前账号对应的出站 session_id：
+// ResolveOutboundSessionID 按客户端会话边界原子解析并持久化当前账号对应的出站 session_id：
 //   - 同账号下不同客户端会话各自独立，绝不合流为同一个全局 UUID；
-//   - 同客户端会话在同一账号上连续多轮复用同一个出站 UUID 并续期 TTL；
-//   - 只要发生账号切换（lastAccountID != currentAccountID，含 A->B 与 A->B->A）
-//     或同请求 failover 换号（forceRotate=true），立即生成全新随机 UUID v4 并覆盖绑定；
-//   - 缓存故障时安全降级：failover 切号直接生成新随机 UUID v4，常规读失败降级为账号隔离的
-//     SHA256(accountID::clientSessionKey)，绝不跨号共用或透传原始客户端 session_id。
+//   - 冷启动及绑定过期重连一律生成全新随机 UUID v4（不依赖静态哈希作为主绑定值），
+//     从根源杜绝绑定过期回切 A 复活旧确定性 UUID；
+//   - 同客户端会话在同一账号上连续多轮仅 EXPIRE 续期，绝不覆写 JSON 绑定；
+//   - 只要发生账号切换（stored.account_id != currentAccountID，含 A->B 与 A->B->A）
+//     或显式 forceRotate=true，单条原子操作递增代次并写入全新随机 UUID v4；
+//   - Redis 共享存储发生真实故障时 fail-closed 返回 ErrOutboundSessionUnavailable，
+//     绝不静默退回旧确定性 UUID 或发出未落库漂移 UUID。
 func (s *IdentityService) ResolveOutboundSessionID(
 	ctx context.Context,
 	account *Account,
 	clientSessionKey string,
 	forceRotate bool,
-) OutboundSessionResolution {
-	fallbackSeed := ""
-	if account != nil && clientSessionKey != "" {
-		fallbackSeed = fmt.Sprintf("%d::%s", account.ID, clientSessionKey)
-	}
-	return s.resolveOutboundSessionID(ctx, account, clientSessionKey, forceRotate, fallbackSeed)
-}
-
-func (s *IdentityService) resolveOutboundSessionID(
-	ctx context.Context,
-	account *Account,
-	clientSessionKey string,
-	forceRotate bool,
-	fallbackSeed string,
-) OutboundSessionResolution {
+) (OutboundSessionResolution, error) {
 	if account == nil {
 		return OutboundSessionResolution{
 			SessionID:       generateRandomUUID(),
+			Gen:             1,
 			AccountSwitched: forceRotate,
-		}
+		}, nil
 	}
 	clientSessionKey = strings.TrimSpace(clientSessionKey)
 	if clientSessionKey == "" {
+		// 无显式会话标识的匿名请求按请求隔离：每次分配一次性随机 UUID v4，不与其他无 SID 请求合流。
 		return OutboundSessionResolution{
 			SessionID:       generateRandomUUID(),
+			Gen:             1,
 			AccountSwitched: forceRotate,
-		}
-	}
-	if fallbackSeed == "" {
-		fallbackSeed = fmt.Sprintf("%d::%s", account.ID, clientSessionKey)
-	}
-	deterministicFallback := func() string {
-		return generateUUIDFromSeed(fallbackSeed)
-	}
-	newFreshUUID := func(avoid string) string {
-		id := generateRandomUUID()
-		if avoid != "" && id == avoid {
-			id = generateRandomUUID()
-		}
-		return id
+		}, nil
 	}
 
-	if s.cache == nil {
-		if forceRotate {
-			return OutboundSessionResolution{
-				SessionID:       newFreshUUID(""),
-				AccountSwitched: true,
-			}
-		}
-		return OutboundSessionResolution{
-			SessionID:       deterministicFallback(),
-			AccountSwitched: false,
-		}
+	initialUUID := generateRandomUUID()
+	rotatedUUID := generateRandomUUID()
+	if rotatedUUID == initialUUID {
+		rotatedUUID = generateRandomUUID()
 	}
-
 	cacheKey := hashOutboundSessionKey(clientSessionKey)
-	binding, err := s.cache.GetOutboundSessionBinding(ctx, cacheKey)
+
+	// 纯内存单测路径（未注入缓存实现）：使用进程内 mutex 维持与 Redis Lua 完全等价的原子绑定语义。
+	if s.cache == nil {
+		s.localSessionsMu.Lock()
+		if s.localSessions == nil {
+			s.localSessions = make(map[string]*OutboundSessionBinding)
+		}
+		res := ResolveAndBindOutboundSessionInMemory(nil, s.localSessions, cacheKey, account.ID, initialUUID, rotatedUUID, forceRotate)
+		s.localSessionsMu.Unlock()
+		return *res, nil
+	}
+
+	res, err := s.cache.ResolveAndBindOutboundSession(ctx, cacheKey, account.ID, initialUUID, rotatedUUID, forceRotate, outboundSessionBindingTTL)
 	if err != nil {
-		logger.LegacyPrintf("service.identity", "Warning: failed to get outbound session binding for account %d: %v", account.ID, err)
-		if forceRotate {
-			return OutboundSessionResolution{
-				SessionID:       newFreshUUID(""),
-				AccountSwitched: true,
-			}
-		}
-		return OutboundSessionResolution{
-			SessionID:       deterministicFallback(),
-			AccountSwitched: false,
-		}
+		logger.LegacyPrintf("service.identity", "Error: failed to atomically resolve outbound session binding for account %d: %v", account.ID, err)
+		return OutboundSessionResolution{}, fmt.Errorf("%w: %w", ErrOutboundSessionUnavailable, err)
 	}
-
-	// 同账号续聊且非同请求 failover 换号：复用已绑定的出站 UUID 并刷新 TTL。
-	if binding != nil && binding.AccountID == account.ID && strings.TrimSpace(binding.SessionID) != "" && !forceRotate {
-		if setErr := s.cache.SetOutboundSessionBinding(ctx, cacheKey, binding, outboundSessionBindingTTL); setErr != nil {
-			logger.LegacyPrintf("service.identity", "Warning: failed to refresh outbound session binding for account %d: %v", account.ID, setErr)
-		}
-		return OutboundSessionResolution{
-			SessionID:       binding.SessionID,
-			AccountSwitched: false,
-		}
+	if res == nil || strings.TrimSpace(res.SessionID) == "" {
+		return OutboundSessionResolution{}, fmt.Errorf("%w: empty outbound session resolution", ErrOutboundSessionUnavailable)
 	}
-
-	// 账号切换（含跨请求 A->B、A->B->A 与同请求 failover）：必须生成全新随机 UUID v4。
-	if forceRotate || (binding != nil && binding.AccountID != 0 && binding.AccountID != account.ID) {
-		prevSID := ""
-		var prevAcc int64
-		if binding != nil {
-			prevSID = binding.SessionID
-			prevAcc = binding.AccountID
-		}
-		freshSID := newFreshUUID(prevSID)
-		nextBinding := &OutboundSessionBinding{
-			AccountID: account.ID,
-			SessionID: freshSID,
-		}
-		if setErr := s.cache.SetOutboundSessionBinding(ctx, cacheKey, nextBinding, outboundSessionBindingTTL); setErr != nil {
-			logger.LegacyPrintf("service.identity", "Warning: failed to persist rotated outbound session binding for account %d: %v", account.ID, setErr)
-		}
+	if res.AccountSwitched {
 		slog.Debug("outbound_session_rotated_on_account_switch",
-			"prev_account_id", prevAcc,
 			"account_id", account.ID,
 			"force_rotate", forceRotate,
-			"new_session_id", freshSID,
+			"gen", res.Gen,
+			"new_session_id", res.SessionID,
 		)
-		return OutboundSessionResolution{
-			SessionID:       freshSID,
-			AccountSwitched: true,
-		}
 	}
-
-	// 冷启动（缓存未命中）：同 (sessionKey, accountID) 走 singleflight + 可选 SET NX 避免并发生成双 UUID。
-	flightKey := fmt.Sprintf("%s::%d", cacheKey, account.ID)
-	val, _, _ := s.sessionFlight.Do(flightKey, func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), identityFlightTimeout)
-		defer cancel()
-
-		current, getErr := s.cache.GetOutboundSessionBinding(sfCtx, cacheKey)
-		if getErr != nil {
-			logger.LegacyPrintf("service.identity", "Warning: failed to re-read outbound session binding for account %d: %v", account.ID, getErr)
-			return OutboundSessionResolution{
-				SessionID:       deterministicFallback(),
-				AccountSwitched: false,
-			}, nil
-		}
-		if current != nil && strings.TrimSpace(current.SessionID) != "" {
-			if current.AccountID == account.ID {
-				_ = s.cache.SetOutboundSessionBinding(sfCtx, cacheKey, current, outboundSessionBindingTTL)
-				return OutboundSessionResolution{
-					SessionID:       current.SessionID,
-					AccountSwitched: false,
-				}, nil
-			}
-			freshSID := newFreshUUID(current.SessionID)
-			nextBinding := &OutboundSessionBinding{
-				AccountID: account.ID,
-				SessionID: freshSID,
-			}
-			if setErr := s.cache.SetOutboundSessionBinding(sfCtx, cacheKey, nextBinding, outboundSessionBindingTTL); setErr != nil {
-				logger.LegacyPrintf("service.identity", "Warning: failed to persist rotated outbound session binding for account %d: %v", account.ID, setErr)
-			}
-			return OutboundSessionResolution{
-				SessionID:       freshSID,
-				AccountSwitched: true,
-			}, nil
-		}
-
-		var initialSID string
-		if account.IsSessionIDMaskingEnabled() {
-			initialSID = newFreshUUID("")
-		} else {
-			initialSID = deterministicFallback()
-		}
-		candidate := &OutboundSessionBinding{
-			AccountID: account.ID,
-			SessionID: initialSID,
-		}
-		if nxCache, ok := s.cache.(outboundSessionBindingNXCache); ok {
-			created, setErr := nxCache.SetOutboundSessionBindingNX(sfCtx, cacheKey, candidate, outboundSessionBindingTTL)
-			if setErr != nil {
-				logger.LegacyPrintf("service.identity", "Warning: failed to persist outbound session binding (SET NX) for account %d: %v", account.ID, setErr)
-				return OutboundSessionResolution{
-					SessionID:       deterministicFallback(),
-					AccountSwitched: false,
-				}, nil
-			}
-			if !created {
-				if winner, winErr := s.cache.GetOutboundSessionBinding(sfCtx, cacheKey); winErr == nil && winner != nil && strings.TrimSpace(winner.SessionID) != "" {
-					if winner.AccountID == account.ID {
-						return OutboundSessionResolution{
-							SessionID:       winner.SessionID,
-							AccountSwitched: false,
-						}, nil
-					}
-					freshSID := newFreshUUID(winner.SessionID)
-					nextBinding := &OutboundSessionBinding{
-						AccountID: account.ID,
-						SessionID: freshSID,
-					}
-					_ = s.cache.SetOutboundSessionBinding(sfCtx, cacheKey, nextBinding, outboundSessionBindingTTL)
-					return OutboundSessionResolution{
-						SessionID:       freshSID,
-						AccountSwitched: true,
-					}, nil
-				}
-			}
-			return OutboundSessionResolution{
-				SessionID:       initialSID,
-				AccountSwitched: false,
-			}, nil
-		}
-
-		if setErr := s.cache.SetOutboundSessionBinding(sfCtx, cacheKey, candidate, outboundSessionBindingTTL); setErr != nil {
-			logger.LegacyPrintf("service.identity", "Warning: failed to persist outbound session binding for account %d: %v", account.ID, setErr)
-			return OutboundSessionResolution{
-				SessionID:       deterministicFallback(),
-				AccountSwitched: false,
-			}, nil
-		}
-		return OutboundSessionResolution{
-			SessionID:       initialSID,
-			AccountSwitched: false,
-		}, nil
-	})
-	if res, ok := val.(OutboundSessionResolution); ok {
-		return res
-	}
-	return OutboundSessionResolution{
-		SessionID:       deterministicFallback(),
-		AccountSwitched: false,
-	}
+	return *res, nil
 }
 
-// RewriteUserIDWithSession 使用调用方已解析好的出站 sessionID 重写 body.metadata.user_id，
-// 保持顶层字段顺序与 thinking 块字节不被破坏。
+// RewriteUserIDWithSession 使用调用方已解析好的出站 sessionID 写入或补齐 body.metadata.user_id，
+// 无论入站 body 缺失 metadata、metadata 为 null/非对象、user_id 为空/null 或非标准格式，
+// 均统一写入标准 FormatMetadataUserID(cachedClientID, accountUUID, sessionID, version)，
+// 同时保持顶层字段顺序与 thinking 块字节不被破坏。
 func (s *IdentityService) RewriteUserIDWithSession(body []byte, accountUUID, cachedClientID, fingerprintUA, sessionID string) ([]byte, error) {
-	if len(body) == 0 || cachedClientID == "" || strings.TrimSpace(sessionID) == "" {
+	sessionID = strings.TrimSpace(sessionID)
+	if len(body) == 0 || cachedClientID == "" || sessionID == "" {
 		return body, nil
 	}
 	accountUUID = strings.TrimSpace(accountUUID)
 
+	version := ExtractCLIVersion(fingerprintUA)
+	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, sessionID, version)
+
 	metadata := gjson.GetBytes(body, "metadata")
-	if !metadata.Exists() || metadata.Type == gjson.Null {
-		return body, nil
-	}
-	if !strings.HasPrefix(strings.TrimSpace(metadata.Raw), "{") {
-		return body, nil
+	if !metadata.Exists() || metadata.Type == gjson.Null || !strings.HasPrefix(strings.TrimSpace(metadata.Raw), "{") {
+		raw, err := marshalAnthropicMetadata(newUserID)
+		if err != nil {
+			return body, nil
+		}
+		newBody, err := sjson.SetRawBytes(body, "metadata", raw)
+		if err != nil {
+			return body, nil
+		}
+		return newBody, nil
 	}
 
 	userIDResult := metadata.Get("user_id")
-	if !userIDResult.Exists() || userIDResult.Type == gjson.Null {
-		return body, nil
-	}
-	rawUserID := ""
-	if userIDResult.Type == gjson.String {
-		rawUserID = userIDResult.String()
-		if strings.TrimSpace(rawUserID) == "" {
-			return body, nil
-		}
-	} else {
-		rawUserID = strings.TrimSpace(userIDResult.Raw)
-		if rawUserID == "" {
-			return body, nil
-		}
-	}
-
-	version := ExtractCLIVersion(fingerprintUA)
-	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, strings.TrimSpace(sessionID), version)
-	if userIDResult.Type == gjson.String && newUserID == rawUserID {
+	if userIDResult.Exists() && userIDResult.Type == gjson.String && userIDResult.String() == newUserID {
 		return body, nil
 	}
 
@@ -1213,20 +1135,23 @@ func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []b
 		}
 	}
 
-	var clientSessionKey, fallbackSeed string
+	var clientSessionKey string
 	if parsed != nil && strings.TrimSpace(parsed.SessionID) != "" {
 		clientSessionKey = "sess:" + strings.TrimSpace(parsed.SessionID)
-		fallbackSeed = fmt.Sprintf("%d::%s", account.ID, parsed.SessionID)
 	} else {
 		clientSessionKey = "uid_raw:" + rawUserID
-		fallbackSeed = fmt.Sprintf("%d::raw::%s", account.ID, rawUserID)
 	}
 
 	forceRotate := false
-	if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
+	if prevAcc, ok := PrevAttemptedAccountIDFromContext(ctx); ok {
+		forceRotate = prevAcc != 0 && prevAcc != account.ID
+	} else if sw, ok := AccountSwitchCountFromContext(ctx); ok && sw > 0 {
 		forceRotate = true
 	}
-	resolution := s.resolveOutboundSessionID(ctx, account, clientSessionKey, forceRotate, fallbackSeed)
+	resolution, err := s.ResolveOutboundSessionID(ctx, account, clientSessionKey, forceRotate)
+	if err != nil {
+		return nil, err
+	}
 
 	version := ExtractCLIVersion(fingerprintUA)
 	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, resolution.SessionID, version)

@@ -37,6 +37,8 @@ func (s *GatewayService) ForwardAsResponses(
 ) (*ForwardResult, error) {
 	startTime := time.Now()
 	resetClaudeOAuthAttemptState(c)
+	// 在任何 apicompat 协议转换剥离 metadata.user_id / prompt_cache_key / conversation / previous_response_id 之前冻结原始入站会话标识。
+	freezeRawOAuthSessionIdentity(c, body, parsed)
 
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
 	if err != nil {
@@ -117,7 +119,10 @@ func (s *GatewayService) ForwardAsResponses(
 
 	if shouldMimicClaudeCode {
 		allowHistory := s.settingService == nil || s.settingService.IsClaudeResponsesMessageCacheEnabled(ctx)
-		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
+		anthropicBody, err = s.applyClaudeCodeOAuthMimicryToBodyWithErr(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Responses clients do not supply Anthropic conversation cache breakpoints.

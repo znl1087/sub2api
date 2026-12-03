@@ -16,13 +16,26 @@ import (
 )
 
 // ForwardCountTokens 转发 count_tokens 请求到上游 API
-// 特点：不记录使用量、仅支持非流式响应
-func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) error {
+// 特点：不记录使用量、仅支持非流式响应；遇到可 failover 的上游错误时在写响应前返回
+// UpstreamFailoverError 交由 handler 受限换号重试，同时恢复调用方的 parsed.Body / parsed.Model。
+func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) (err error) {
 	resetClaudeOAuthAttemptState(c)
 	if parsed == nil {
 		s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return fmt.Errorf("parse request: empty request")
 	}
+	origParsedBody := append([]byte(nil), parsed.Body.Bytes()...)
+	origParsedModel := parsed.Model
+	defer func() {
+		var failoverErr *UpstreamFailoverError
+		if err != nil && errors.As(err, &failoverErr) {
+			_ = parsed.ReplaceBody(origParsedBody)
+			parsed.Model = origParsedModel
+		}
+	}()
+	// 在任何 body 改写之前冻结原始会话标识与 SessionContext（复用同一可信 IP 策略），
+	// 确保与 /v1/messages 算出字节级一致的键。
+	freezeRawOAuthSessionIdentity(c, origParsedBody, parsed)
 	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
 	// 返回 nil 避免 handler 层记录为错误，也不设置 ops 上游错误上下文。
 	// 凭据只能走其他协议的 OAuth 账号同理，且必须在取 token、建请求之前拦下。
@@ -82,12 +95,23 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return err
 	}
 
-	isClaudeCodeCT := IsClaudeCodeClient(ctx) || isClaudeCodeClient(c.GetHeader("User-Agent"), parsed.MetadataUserID)
+	clientUA := ""
+	if c != nil {
+		clientUA = c.GetHeader("User-Agent")
+	}
+	isClaudeCodeCT := isVerifiedFirstPartyClaudeCodeRequest(ctx, clientUA, parsed.MetadataUserID, body)
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT
 
 	if shouldMimicClaudeCode {
+		if err := replaceBody(stripBillingAttributionBlocksFromSystem(body)); err != nil {
+			return err
+		}
 		var normalizedBody []byte
-		normalizedBody, reqModel = normalizeClaudeOAuthRequestBody(body, reqModel, claudeOAuthNormalizeOptions{clientOS: c.Request.Header.Get("X-Stainless-OS")})
+		clientOS := ""
+		if c != nil && c.Request != nil {
+			clientOS = c.Request.Header.Get("X-Stainless-OS")
+		}
+		normalizedBody, reqModel = normalizeClaudeOAuthRequestBody(body, reqModel, claudeOAuthNormalizeOptions{clientOS: clientOS})
 		if err := replaceBody(normalizedBody); err != nil {
 			return err
 		}
@@ -161,6 +185,10 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	// 构建上游请求
 	upstreamReq, wireBody, err := s.buildCountTokensRequest(ctx, c, account, body, token, tokenType, reqModel, shouldMimicClaudeCode)
 	if err != nil {
+		if errors.Is(err, ErrOutboundSessionUnavailable) {
+			s.countTokensError(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry")
+			return err
+		}
 		s.countTokensError(c, http.StatusInternalServerError, "api_error", "Failed to build request")
 		return err
 	}
@@ -175,8 +203,14 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		}
 	}
 
+	passthroughClientVer := ""
+	if account.IsOAuth() && !shouldMimicClaudeCode && c != nil && c.Request != nil {
+		passthroughClientVer = resolveClaudeOAuthPassthroughClientVersion(c.Request.Header, body)
+	}
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfileForVersion(account, passthroughClientVer)
+
 	// 发送请求
-	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 	if err != nil {
 		setOpsUpstreamError(c, 0, sanitizeUpstreamErrorMessage(err.Error()), "")
 		s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Request failed")
@@ -203,7 +237,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
 		retryReq, retryWireBody, buildErr := s.buildCountTokensRequest(ctx, c, account, filteredBody, token, tokenType, reqModel, shouldMimicClaudeCode)
 		if buildErr == nil {
-			retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+			retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 			if retryErr == nil {
 				if retryResp.StatusCode < 400 {
 					// count_tokens 签名重试成功后记录最终 wire body，错误响应仍保留原 body 便于后续处理。
@@ -232,7 +266,10 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	// 处理错误响应
 	if resp.StatusCode >= 400 {
 		// 标记账号状态（429/529等）；传入实际发往上游的模型，临时不可调度规则才能按模型隔离
-		s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, reqModel)
+		shouldDisable := false
+		if s.rateLimitService != nil {
+			shouldDisable = s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, reqModel)
+		}
 
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -256,6 +293,29 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 				account.Type,
 				truncateForLog(respBody, s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes),
 			)
+		}
+
+		// 可 failover 错误在向客户端写错误响应前返回 UpstreamFailoverError，由 handler 受限换号重试。
+		if shouldDisable || s.shouldFailoverUpstreamError(resp.StatusCode) {
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				ProxyID:            opsUpstreamProxyID(account),
+				ProxyName:          opsUpstreamProxyName(account),
+				Platform:           account.Platform,
+				AccountID:          account.ID,
+				AccountName:        account.Name,
+				UpstreamStatusCode: resp.StatusCode,
+				UpstreamRequestID:  resp.Header.Get("x-request-id"),
+				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+				Kind:               "failover",
+				Message:            upstreamMsg,
+				Detail:             upstreamDetail,
+			})
+			return decorateProviderForbiddenFailover(c, account, &UpstreamFailoverError{
+				StatusCode:             resp.StatusCode,
+				ResponseBody:           respBody,
+				ResponseHeaders:        resp.Header.Clone(),
+				RetryableOnSameAccount: !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+			})
 		}
 
 		// 返回简化的错误响应
@@ -514,25 +574,18 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		ctAttemptSession *claudeOAuthAttemptSessionState
 	)
 	if account.IsOAuth() && s.identityService != nil {
-		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, clientHeaders)
+		fpHeaders := clientHeaders
+		if mimicClaudeCode {
+			fpHeaders = nil
+		}
+		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, fpHeaders)
 		if err == nil {
 			ctFingerprint = fp
 		}
-		if !ctEnableMPT {
-			ctAttemptSession = s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, nil)
-			accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
-			deviceID := resolveAccountClaudeDeviceID(account, fp)
-			fpUA := ""
-			if fp != nil {
-				fpUA = fp.UserAgent
-			} else {
-				fpUA = account.ClaudeVersionProfile().UserAgent()
-			}
-			if deviceID != "" && ctAttemptSession != nil && ctAttemptSession.OutboundSession != "" {
-				if newBody, err := s.identityService.RewriteUserIDWithSession(body, accountUUID, deviceID, fpUA, ctAttemptSession.OutboundSession); err == nil && len(newBody) > 0 {
-					body = newBody
-				}
-			}
+		var sessErr error
+		ctAttemptSession, sessErr = s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, nil)
+		if sessErr != nil {
+			return nil, nil, sessErr
 		}
 	}
 
@@ -541,16 +594,41 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	if ctEnableFP {
 		billingFingerprint = ctFingerprint
 	}
-	// 一致性铁律：同一次请求内只取一次版本特征，billing cc_version / cc_entrypoint、
+	// 一致性铁律：同一次请求内建立单一版本事实来源，billing cc_version / cc_entrypoint、
 	// 出站 User-Agent、anthropic-beta 集合共用这一份决策（同 buildUpstreamRequest）。
 	ctAccountProfile := account.ClaudeVersionProfile()
-	ctMimicUserAgent := ctAccountProfile.UserAgent()
+	ctEffectiveProfile := ctAccountProfile
 	ctOutboundUA := ""
+	ctTargetEntrypoint := ""
 	if tokenType == "oauth" {
-		var ctTargetEntrypoint string
-		ctOutboundUA, ctTargetEntrypoint = resolveClaudeOAuthOutboundUAAndEntrypoint(
-			ctMimicUserAgent, mimicClaudeCode, billingFingerprint, clientHeaders, body,
+		ctEffectiveProfile, ctOutboundUA, ctTargetEntrypoint = resolveClaudeOAuthEffectiveProfileAndUA(
+			account, mimicClaudeCode, billingFingerprint, clientHeaders, body,
 		)
+	}
+
+	if account.IsOAuth() && s.identityService != nil && mustRewriteClaudeOAuthSessionMetadata(ctEnableMPT, ctAttemptSession) {
+		accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+		deviceID := resolveAccountClaudeDeviceID(account, ctFingerprint)
+		metaUA := ctOutboundUA
+		if metaUA == "" {
+			if ctFingerprint != nil && ctFingerprint.UserAgent != "" {
+				metaUA = ctFingerprint.UserAgent
+			} else {
+				metaUA = ctEffectiveProfile.UserAgent()
+			}
+		}
+		if deviceID != "" && ctAttemptSession != nil && ctAttemptSession.OutboundSession != "" {
+			if newBody, err := s.identityService.RewriteUserIDWithSession(body, accountUUID, deviceID, metaUA, ctAttemptSession.OutboundSession); err == nil && len(newBody) > 0 {
+				body = newBody
+			}
+		}
+	}
+
+	if tokenType == "oauth" && isClaudeOAuthAccountSwitched(ctx, c, ctAttemptSession) {
+		body = clearPreviousMessageIDInBody(body)
+	}
+
+	if tokenType == "oauth" {
 		body = syncBillingHeaderVersionAndEntrypoint(body, ctOutboundUA, ctTargetEntrypoint)
 	}
 
@@ -558,7 +636,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	// 顺序约束同 buildUpstreamRequest。
 	ctEffectiveDropSet := mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account, modelID))
 	finalBetaHeader, finalBetaShouldSet := s.computeFinalCountTokensAnthropicBeta(
-		tokenType, mimicClaudeCode, modelID, clientHeaders, body, ctEffectiveDropSet, ctAccountProfile.BetasForModel(modelID),
+		tokenType, mimicClaudeCode, modelID, clientHeaders, body, ctEffectiveDropSet, ctEffectiveProfile.BetasForModel(modelID),
 	)
 
 	// 账号覆写了 anthropic-beta 时，覆写值即最终上游值：净化以覆写值为准
@@ -574,6 +652,10 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 
 	body = sanitizeCountTokensRequestBody(body)
 
+	if tokenType == "oauth" {
+		body = recomputeFinalBillingCCH(body)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, err
@@ -588,13 +670,16 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		setAnthropicAPIKeyAuthHeader(req.Header, account, token, baseURL)
 	}
 
-	// 白名单透传 headers（恢复真实 wire casing）
-	for key, values := range clientHeaders {
-		lowerKey := strings.ToLower(key)
-		if allowedHeaders[lowerKey] {
-			wireKey := resolveWireCasing(key)
-			for _, v := range values {
-				addHeaderRaw(req.Header, wireKey, v)
+	// 白名单透传 headers（恢复真实 wire casing）；
+	// OAuth mimicry 路径跳过客户端原始头透传（与 messages mimicry 保持一致，避免第三方头混入）。
+	if tokenType != "oauth" || !mimicClaudeCode {
+		for key, values := range clientHeaders {
+			lowerKey := strings.ToLower(key)
+			if allowedHeaders[lowerKey] {
+				wireKey := resolveWireCasing(key)
+				for _, v := range values {
+					addHeaderRaw(req.Header, wireKey, v)
+				}
 			}
 		}
 	}
@@ -602,6 +687,13 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	// OAuth 账号：应用指纹到请求头（受设置开关控制）
 	if ctEnableFP && ctFingerprint != nil {
 		s.identityService.ApplyFingerprint(req, ctFingerprint)
+		if tokenType == "oauth" && !mimicClaudeCode && isFirstPartyClaudeCLIUserAgent(getHeaderRaw(clientHeaders, "User-Agent")) {
+			for _, key := range []string{"X-Stainless-Package-Version", "X-Stainless-Runtime-Version"} {
+				if v := strings.TrimSpace(getHeaderRaw(clientHeaders, key)); v != "" {
+					setHeaderRaw(req.Header, resolveWireCasing(key), v)
+				}
+			}
+		}
 	}
 
 	// 确保必要的 headers 存在（保持原始大小写）
@@ -641,10 +733,8 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 			ctSessionHeaderSet = true
 		}
 	}
-	if !ctSessionHeaderSet && tokenType == "oauth" && !ctEnableMPT && ctAttemptSession != nil && ctAttemptSession.OutboundSession != "" {
-		if getHeaderRaw(req.Header, "X-Claude-Code-Session-Id") != "" || ClaudeCodeSessionIDFromHeader(c) != "" {
-			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", ctAttemptSession.OutboundSession)
-		}
+	if !ctSessionHeaderSet && tokenType == "oauth" && mustRewriteClaudeOAuthSessionMetadata(ctEnableMPT, ctAttemptSession) && ctAttemptSession != nil && ctAttemptSession.OutboundSession != "" {
+		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", ctAttemptSession.OutboundSession)
 	}
 
 	// 跨号切换附带头部卫生：清除客户端透传的 X-Claude-Code-Prev-Message-Id。

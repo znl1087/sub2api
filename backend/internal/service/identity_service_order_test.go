@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 )
 
 type identityCacheStub struct {
+	mu              sync.Mutex
 	maskedSessionID string
 	sessionBindings map[string]*OutboundSessionBinding
 }
@@ -27,24 +29,21 @@ func (s *identityCacheStub) SetMaskedSessionID(_ context.Context, _ int64, sessi
 	s.maskedSessionID = sessionID
 	return nil
 }
-func (s *identityCacheStub) GetOutboundSessionBinding(_ context.Context, sessionKey string) (*OutboundSessionBinding, error) {
-	if s.sessionBindings == nil {
-		return nil, nil
-	}
-	b, ok := s.sessionBindings[sessionKey]
-	if !ok || b == nil {
-		return nil, nil
-	}
-	clone := *b
-	return &clone, nil
-}
-func (s *identityCacheStub) SetOutboundSessionBinding(_ context.Context, sessionKey string, binding *OutboundSessionBinding, _ time.Duration) error {
+func (s *identityCacheStub) ResolveAndBindOutboundSession(
+	_ context.Context,
+	sessionKey string,
+	accountID int64,
+	initialUUID string,
+	rotatedUUID string,
+	forceRotate bool,
+	_ time.Duration,
+) (*OutboundSessionResolution, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.sessionBindings == nil {
 		s.sessionBindings = make(map[string]*OutboundSessionBinding)
 	}
-	clone := *binding
-	s.sessionBindings[sessionKey] = &clone
-	return nil
+	return ResolveAndBindOutboundSessionInMemory(nil, s.sessionBindings, sessionKey, accountID, initialUUID, rotatedUUID, forceRotate), nil
 }
 
 func TestIdentityService_RewriteUserID_PreservesTopLevelFieldOrder(t *testing.T) {
