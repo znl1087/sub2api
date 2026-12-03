@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -1143,4 +1144,333 @@ func TestHandler_R2_3_DelayedARequestRejectedAfterBCommits(t *testing.T) {
 	require.NotNil(t, bObs)
 	require.Equal(t, accB.ID, bObs.AccountID)
 	require.Equal(t, int64(2), bObs.Gen)
+}
+
+type r3UpstreamHook func(*http.Request) (*http.Response, error)
+
+func (f r3UpstreamHook) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return f(req)
+}
+
+func (f r3UpstreamHook) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return f(req)
+}
+
+func runHandlerR3_1SignatureRetryRedisSuite(t *testing.T, rdbFirst, rdbSecond *redis.Client) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+
+	endpoints := []struct {
+		path string
+		call func(*GatewayHandler, *gin.Context)
+		ok   string
+	}{
+		{"/v1/messages", (*GatewayHandler).Messages, `{"id":"msg_r31_handler_ok","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`},
+		{"/v1/messages/count_tokens", (*GatewayHandler).CountTokens, `{"input_tokens":21}`},
+	}
+
+	for _, ep := range endpoints {
+		for _, advanced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/advanced_%t", strings.TrimPrefix(ep.path, "/v1/"), advanced), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				group := &service.Group{ID: 9880, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+				accA := newHandlerOAuthAccount(9881, group.ID, 1, strings.Repeat("3a", 32), "r31-h-a")
+				accB := newHandlerOAuthAccount(9882, group.ID, 2, strings.Repeat("3b", 32), "r31-h-b")
+
+				actor := service.NewIdentityService(repository.NewIdentityCache(rdbSecond))
+				raw := `{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"q1"},{"role":"assistant","content":[{"type":"thinking","thinking":"test","signature":"old"},{"type":"text","text":"a1"}]},{"role":"user","content":"q2"}]}`
+				c, rec := makeR2HandlerGinContext(group, ep.path, raw, 9883)
+				c.Request.Header.Set("X-Claude-Code-Session-Id", fmt.Sprintf("r31-handler-%s-%t", ep.path, advanced))
+				key := service.ExtractRawOAuthSessionIdentity(c, []byte(raw), nil).ClientSessionKey
+
+				seed, err := actor.ResolveOutboundSessionID(ctx, accA, key, false)
+				require.NoError(t, err)
+				require.Equal(t, int64(1), seed.Gen)
+
+				type advanceReport struct {
+					observed string
+					latest   service.OutboundSessionResolution
+					err      error
+				}
+				firstSend := make(chan string, 1)
+				resumed := make(chan advanceReport, 1)
+				if advanced {
+					go func() {
+						select {
+						case sid := <-firstSend:
+							obs, err := actor.ObserveOutboundSession(ctx, key)
+							if err != nil || obs == nil {
+								resumed <- advanceReport{err: fmt.Errorf("read B/gen2: obs=%+v err=%v", obs, err)}
+								return
+							}
+							if obs.AccountID != accB.ID || obs.Gen != 2 || obs.SessionID != sid {
+								resumed <- advanceReport{err: fmt.Errorf("unexpected B/gen2 binding=%+v sid=%s", obs, sid)}
+								return
+							}
+							a3, err := actor.ResolveOutboundSessionIDWithOptions(ctx, accA, key, service.OutboundSessionResolveOptions{
+								ExpectedAccountID:    obs.AccountID,
+								ExpectedGen:          obs.Gen,
+								ExpectedVersionToken: obs.VersionToken,
+							})
+							if err != nil || a3.Gen != 3 {
+								resumed <- advanceReport{err: fmt.Errorf("commit A/gen3: res=%+v err=%v", a3, err)}
+								return
+							}
+							b4, err := actor.ResolveOutboundSessionIDWithOptions(ctx, accB, key, service.OutboundSessionResolveOptions{
+								ExpectedAccountID:    accA.ID,
+								ExpectedGen:          a3.Gen,
+								ExpectedVersionToken: a3.VersionToken,
+							})
+							resumed <- advanceReport{observed: sid, latest: b4, err: err}
+						case <-ctx.Done():
+							resumed <- advanceReport{err: ctx.Err()}
+						}
+					}()
+				}
+
+				var (
+					capturedMu sync.Mutex
+					captured   []string
+					rep        advanceReport
+				)
+				hook := r3UpstreamHook(func(req *http.Request) (*http.Response, error) {
+					sid := req.Header.Get("X-Claude-Code-Session-Id")
+					capturedMu.Lock()
+					captured = append(captured, sid)
+					n := len(captured)
+					capturedMu.Unlock()
+					if n == 1 {
+						if advanced {
+							firstSend <- sid
+							select {
+							case rep = <-resumed:
+								if rep.err != nil {
+									return nil, rep.err
+								}
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+						}
+						return makeHandlerResp(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}`), nil
+					}
+					return makeHandlerResp(http.StatusOK, ep.ok), nil
+				})
+
+				counts := &r2CountingConcurrencyCache{}
+				cfg := &config.Config{
+					RunMode: config.RunModeSimple,
+					Gateway: config.GatewayConfig{MaxLineSize: 10 * 1024 * 1024, MaxAccountSwitches: 3},
+				}
+				sched := newHandlerTestSchedulerCache(accB)
+				rateRepo := &handlerTestRateLimitAccountRepo{sched: sched}
+				conc := service.NewConcurrencyService(counts)
+				billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+				t.Cleanup(billing.Stop)
+				gw := service.NewGatewayService(
+					rateRepo,
+					&groupMapRepo{fakeGroupRepo: &fakeGroupRepo{}, groups: map[int64]*service.Group{group.ID: group}},
+					&handlerTestUsageLogRepo{},
+					nil, nil, nil, nil, nil,
+					cfg, service.NewSchedulerSnapshotService(sched, nil, nil, nil, nil), conc, nil,
+					service.NewRateLimitService(rateRepo, nil, cfg, nil, nil), billing,
+					service.NewIdentityService(repository.NewIdentityCache(rdbFirst)), hook, &service.DeferredService{},
+					nil, nil, nil, nil,
+					service.NewSettingService(&handlerTestSettingRepo{}, cfg),
+					nil, nil, nil, nil, nil, nil, nil,
+				)
+				h := &GatewayHandler{
+					gatewayService:      gw,
+					concurrencyHelper:   NewConcurrencyHelper(conc, SSEPingFormatClaude, 0),
+					billingCacheService: billing,
+					cfg:                 cfg,
+					maxAccountSwitches:  3,
+				}
+
+				ep.call(h, c)
+				require.Equal(t, counts.accountIn.Load(), counts.accountOut.Load())
+				require.Equal(t, counts.userIn.Load(), counts.userOut.Load())
+
+				capturedMu.Lock()
+				gotCaptured := append([]string(nil), captured...)
+				capturedMu.Unlock()
+
+				if advanced {
+					require.NoError(t, rep.err)
+					require.Equal(t, int64(4), rep.latest.Gen)
+					require.NotEqual(t, rep.observed, rep.latest.SessionID)
+					require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+					require.Len(t, gotCaptured, 1, "B/gen2 400 retry must abort after B/gen4 committed")
+					return
+				}
+
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.Len(t, gotCaptured, 2)
+				require.Equal(t, gotCaptured[0], gotCaptured[1], "unchanged B/gen2 400 retry must reuse same SID")
+			})
+		}
+	}
+}
+
+func TestHandler_R3_1_Miniredis_InService400RetryRevalidatesSharedCAS(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdbFirst := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	rdbSecond := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() {
+		_ = rdbFirst.Close()
+		_ = rdbSecond.Close()
+	})
+	runHandlerR3_1SignatureRetryRedisSuite(t, rdbFirst, rdbSecond)
+}
+
+func TestHandler_R3_1_RealRedisSocket_InService400RetryRevalidatesSharedCAS(t *testing.T) {
+	socket := os.Getenv("PR5_R2_REDIS_SOCKET")
+	if socket == "" {
+		t.Skip("PR5_R2_REDIS_SOCKET not set; skipping real Redis socket verification")
+	}
+	rdbFirst := redis.NewClient(&redis.Options{Network: "unix", Addr: socket})
+	rdbSecond := redis.NewClient(&redis.Options{Network: "unix", Addr: socket})
+	t.Cleanup(func() {
+		_ = rdbFirst.Close()
+		_ = rdbSecond.Close()
+	})
+	require.NoError(t, rdbFirst.Ping(context.Background()).Err())
+	require.NoError(t, rdbSecond.Ping(context.Background()).Err())
+	runHandlerR3_1SignatureRetryRedisSuite(t, rdbFirst, rdbSecond)
+}
+
+type handlerR3AnchorErrIdentityCache struct {
+	*handlerTestIdentityCache
+	failNextRead  atomic.Bool
+	failNextWrite atomic.Bool
+}
+
+func (c *handlerR3AnchorErrIdentityCache) GetResponsesSessionAnchor(ctx context.Context, key string) (string, bool, error) {
+	if c.failNextRead.Swap(false) {
+		return "", false, errors.New("simulated Redis anchor GET failure")
+	}
+	return c.handlerTestIdentityCache.GetResponsesSessionAnchor(ctx, key)
+}
+
+func (c *handlerR3AnchorErrIdentityCache) SetResponsesSessionAnchor(ctx context.Context, key, value string, ttl time.Duration) error {
+	if c.failNextWrite.Swap(false) {
+		return errors.New("simulated Redis anchor SET failure")
+	}
+	return c.handlerTestIdentityCache.SetResponsesSessionAnchor(ctx, key, value, ttl)
+}
+
+func TestHandler_R3_6_ResponsesAnchorReadWriteFailClosed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 9890, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+	accA := newHandlerOAuthAccount(9891, group.ID, 1, strings.Repeat("4a", 32), "r36-h-a")
+
+	idCache := &handlerR3AnchorErrIdentityCache{handlerTestIdentityCache: newHandlerTestIdentityCache()}
+	var upstreamCalls atomic.Int32
+	hook := r3UpstreamHook(func(_ *http.Request) (*http.Response, error) {
+		n := upstreamCalls.Add(1)
+		sse := fmt.Sprintf(
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r36_h_%d\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n"+
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"+
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"+
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n"+
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			n,
+		)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	})
+	usageRepo := &handlerTestUsageLogRepo{}
+	slots := &r2CountingConcurrencyCache{}
+	cfg := &config.Config{
+		RunMode: config.RunModeSimple,
+		Gateway: config.GatewayConfig{MaxLineSize: 10 * 1024 * 1024, MaxAccountSwitches: 3},
+	}
+	sched := newHandlerTestSchedulerCache(accA)
+	rateRepo := &handlerTestRateLimitAccountRepo{sched: sched}
+	conc := service.NewConcurrencyService(slots)
+	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+	gw := service.NewGatewayService(
+		rateRepo,
+		&groupMapRepo{fakeGroupRepo: &fakeGroupRepo{}, groups: map[int64]*service.Group{group.ID: group}},
+		usageRepo,
+		nil, nil, nil, nil, nil,
+		cfg, service.NewSchedulerSnapshotService(sched, nil, nil, nil, nil), conc, nil,
+		service.NewRateLimitService(rateRepo, nil, cfg, nil, nil), billing,
+		service.NewIdentityService(idCache), hook, &service.DeferredService{},
+		nil, nil, nil, nil,
+		service.NewSettingService(&handlerTestSettingRepo{}, cfg),
+		nil, nil, nil, nil, nil, nil, nil,
+	)
+	h := &GatewayHandler{
+		gatewayService:      gw,
+		concurrencyHelper:   NewConcurrencyHelper(conc, SSEPingFormatClaude, 0),
+		billingCacheService: billing,
+		cfg:                 cfg,
+		maxAccountSwitches:  3,
+	}
+
+	makeRespCtx := func(body string, apiKeyID int64) (*gin.Context, *httptest.ResponseRecorder) {
+		c, rec := makeR2HandlerGinContext(group, "/v1/responses", body, apiKeyID)
+		c.Request.Header.Del("X-Claude-Code-Session-Id")
+		c.Request.Header.Set("User-Agent", "resp-client/1.0")
+		return c, rec
+	}
+
+	// 1. Healthy turn 1 -> 200 with response ID
+	c1, rec1 := makeRespCtx(`{"model":"claude-opus-5-5","input":"hi","stream":false}`, 9892)
+	h.Responses(c1)
+	require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+	respID1 := gjson.GetBytes(rec1.Body.Bytes(), "id").String()
+	require.NotEmpty(t, respID1)
+
+	// 2. Anchor GET error on continuation -> 503 JSON, zero extra upstream calls
+	callsBefore := upstreamCalls.Load()
+	idCache.failNextRead.Store(true)
+	c2, rec2 := makeRespCtx(fmt.Sprintf(`{"model":"claude-opus-5-5","input":"follow","previous_response_id":%q,"stream":false}`, respID1), 9892)
+	h.Responses(c2)
+	require.Equal(t, http.StatusServiceUnavailable, rec2.Code, rec2.Body.String())
+	require.Equal(t, callsBefore, upstreamCalls.Load(), "anchor GET error must issue zero upstream calls")
+
+	// 2b. Anchor GET error on streaming continuation after queue heartbeat -> response.failed SSE frame, zero extra upstream calls
+	idCache.failNextRead.Store(true)
+	c2s, rec2s := makeRespCtx(fmt.Sprintf(`{"model":"claude-opus-5-5","input":"follow stream","previous_response_id":%q,"stream":true}`, respID1), 9892)
+	delayedSlots := &r2DelayedUserSlotCache{}
+	hWait := &GatewayHandler{
+		gatewayService:      gw,
+		concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(delayedSlots), SSEPingFormatClaude, 5*time.Millisecond),
+		billingCacheService: billing,
+		cfg:                 cfg,
+		maxAccountSwitches:  3,
+	}
+	hWait.Responses(c2s)
+	require.Contains(t, rec2s.Body.String(), "event: response.failed", rec2s.Body.String())
+	require.Equal(t, callsBefore, upstreamCalls.Load(), "streaming anchor GET error must issue zero upstream calls")
+	require.Equal(t, delayedSlots.accountIn.Load(), delayedSlots.accountOut.Load())
+	require.Equal(t, delayedSlots.userIn.Load(), delayedSlots.userOut.Load())
+
+	// 3. Anchor SET error on non-streaming Responses -> 503 JSON, no response.id published
+	idCache.failNextWrite.Store(true)
+	c3, rec3 := makeRespCtx(`{"model":"claude-opus-5-5","input":"new","stream":false}`, 9892)
+	h.Responses(c3)
+	require.Equal(t, http.StatusServiceUnavailable, rec3.Code, rec3.Body.String())
+	require.Empty(t, gjson.GetBytes(rec3.Body.Bytes(), "id").String())
+
+	// 4. Anchor SET error on streaming Responses -> response.failed emitted, no response.created / response.completed
+	idCache.failNextWrite.Store(true)
+	c4, rec4 := makeRespCtx(`{"model":"claude-opus-5-5","input":"new stream","stream":true}`, 9892)
+	h.Responses(c4)
+	body4 := rec4.Body.String()
+	require.Contains(t, body4, "event: response.failed", body4)
+	require.Contains(t, body4, `"status":"failed"`, body4)
+	require.NotContains(t, body4, "event: response.created", body4)
+	require.NotContains(t, body4, "event: response.completed", body4)
+
+	require.Equal(t, slots.accountIn.Load(), slots.accountOut.Load())
+	require.Equal(t, slots.userIn.Load(), slots.userOut.Load())
 }

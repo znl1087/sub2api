@@ -239,7 +239,16 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		logger.LegacyPrintf("service.gateway", "Account %d: detected thinking block signature error on count_tokens, retrying with filtered thinking blocks", account.ID)
 
 		filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
+		invalidateClaudeOAuthAttemptSessionForRetry(c)
 		retryReq, retryWireBody, buildErr := s.buildCountTokensRequest(ctx, c, account, filteredBody, token, tokenType, reqModel, shouldMimicClaudeCode)
+		if IsOutboundSessionRetryableError(buildErr) {
+			msg := "Session binding store unavailable, please retry"
+			if errors.Is(buildErr, ErrOutboundSessionConflict) {
+				msg = "Session binding state changed concurrently, please retry"
+			}
+			s.countTokensError(c, http.StatusServiceUnavailable, "service_unavailable", msg)
+			return buildErr
+		}
 		if buildErr == nil {
 			retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 			if retryErr == nil {
@@ -587,7 +596,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 			ctFingerprint = fp
 		}
 		var sessErr error
-		ctAttemptSession, sessErr = s.resolveClaudeOAuthAttemptSession(ctx, c, account, body, nil)
+		ctAttemptSession, sessErr = s.resolveClaudeOAuthAttemptSessionWithKind(ctx, c, account, body, nil, true)
 		if sessErr != nil {
 			return nil, nil, sessErr
 		}
@@ -747,13 +756,10 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", ctAttemptSession.OutboundSession)
 	}
 
-	// 头部 previous_message_id 归属校验（R2-5）：归属不匹配或未知时一律清除。
+	// 头部 previous_message_id 归属校验（R2-5 / R3-5）：从入站 clientHeaders 显式校验，
+	// 归属当前账号且非 mimicry 时透传单个规范化头，归属不匹配/未知/切号时清除。
 	if tokenType == "oauth" {
-		if prevHdr := strings.TrimSpace(getHeaderRaw(req.Header, "X-Claude-Code-Prev-Message-Id")); prevHdr != "" {
-			if !s.isPreviousMessageIDAllowedForAccount(ctx, c, account, ctAttemptSession, prevHdr) {
-				deleteHeaderAllForms(req.Header, "X-Claude-Code-Prev-Message-Id")
-			}
-		}
+		s.applyValidatedPreviousMessageIDHeader(ctx, c, account, ctAttemptSession, req, clientHeaders, mimicClaudeCode)
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）

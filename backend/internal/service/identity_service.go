@@ -235,28 +235,45 @@ func cloneFingerprint(fp *Fingerprint) *Fingerprint {
 }
 
 // OutboundSessionBinding 记录单个客户端会话当前绑定的上游账号、出站 Claude session UUID、
-// 单调代次以及上一次切换来源（prev_account_id / prev_gen）。
+// 单调代次、跨重建唯一版本令牌（version_token）以及上一次切换来源（prev_account_id / prev_gen / prev_version_token）。
 // JSON 序列化时所有整型字段均以精确十进制字符串保存，彻底避免 Redis Lua IEEE-754 double 精度丢失；
-// 反序列化兼容旧版安全整数格式及缺失 gen 的旧记录。
+// 反序列化兼容旧版安全整数格式及缺失 gen / version_token 的旧记录。
 type OutboundSessionBinding struct {
-	AccountID     int64  `json:"account_id"`
-	SessionID     string `json:"session_id"`
-	Gen           int64  `json:"gen,omitempty"`
-	PrevAccountID int64  `json:"prev_account_id,omitempty"`
-	PrevGen       int64  `json:"prev_gen,omitempty"`
+	AccountID        int64  `json:"account_id"`
+	SessionID        string `json:"session_id"`
+	Gen              int64  `json:"gen,omitempty"`
+	VersionToken     string `json:"version_token,omitempty"`
+	PrevAccountID    int64  `json:"prev_account_id,omitempty"`
+	PrevGen          int64  `json:"prev_gen,omitempty"`
+	PrevVersionToken string `json:"prev_version_token,omitempty"`
 }
 
-// IsValidOutboundSessionID 校验出站 session_id 非空、无首尾空白且不含控制字符。
-func IsValidOutboundSessionID(s string) bool {
-	if s == "" || strings.TrimSpace(s) != s {
+const (
+	maxOutboundASCIITokenLength = 128
+	maxLegacySafeJSONInt64      = int64(9007199254740991) // 2^53 - 1，与 Lua IEEE-754 double 安全正整数范围严格等价
+)
+
+func isValidOutboundASCIIToken(s string) bool {
+	if len(s) == 0 || len(s) > maxOutboundASCIITokenLength {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+		if s[i] < 0x21 || s[i] > 0x7e {
 			return false
 		}
 	}
 	return true
+}
+
+// IsValidOutboundSessionID 校验出站 session_id 为长度 1..128 的纯可打印非空白 ASCII（0x21..0x7e），
+// 与 Redis Lua 脚本保持字节级一致，拒绝所有 ASCII/Unicode 空白（含 U+00A0）及控制字符（R3-3）。
+func IsValidOutboundSessionID(s string) bool {
+	return isValidOutboundASCIIToken(s)
+}
+
+// IsValidOutboundVersionToken 校验跨重建唯一 version_token 为长度 1..128 的纯可打印非空白 ASCII（0x21..0x7e）。
+func IsValidOutboundVersionToken(s string) bool {
+	return isValidOutboundASCIIToken(s)
 }
 
 func parseStrictPositiveInt64JSON(raw json.RawMessage) (int64, error) {
@@ -264,8 +281,9 @@ func parseStrictPositiveInt64JSON(raw json.RawMessage) (int64, error) {
 	if len(trimmed) == 0 {
 		return 0, errors.New("empty integer")
 	}
+	isQuoted := trimmed[0] == '"'
 	var digits string
-	if trimmed[0] == '"' {
+	if isQuoted {
 		if err := json.Unmarshal(trimmed, &digits); err != nil {
 			return 0, err
 		}
@@ -284,21 +302,28 @@ func parseStrictPositiveInt64JSON(raw json.RawMessage) (int64, error) {
 	if err != nil || val <= 0 {
 		return 0, fmt.Errorf("out-of-range int64 %q", digits)
 	}
+	if !isQuoted && val > maxLegacySafeJSONInt64 {
+		return 0, fmt.Errorf("unsafe legacy numeric int64 %q", digits)
+	}
 	return val, nil
 }
 
 // MarshalJSON 将所有整型标识以精确十进制字符串编码，保证全宽 int64 在 Redis Lua 中无损比较。
 func (b OutboundSessionBinding) MarshalJSON() ([]byte, error) {
 	type wire struct {
-		AccountID     string `json:"account_id"`
-		SessionID     string `json:"session_id"`
-		Gen           string `json:"gen,omitempty"`
-		PrevAccountID string `json:"prev_account_id,omitempty"`
-		PrevGen       string `json:"prev_gen,omitempty"`
+		AccountID        string `json:"account_id"`
+		SessionID        string `json:"session_id"`
+		Gen              string `json:"gen,omitempty"`
+		VersionToken     string `json:"version_token,omitempty"`
+		PrevAccountID    string `json:"prev_account_id,omitempty"`
+		PrevGen          string `json:"prev_gen,omitempty"`
+		PrevVersionToken string `json:"prev_version_token,omitempty"`
 	}
 	w := wire{
-		AccountID: strconv.FormatInt(b.AccountID, 10),
-		SessionID: b.SessionID,
+		AccountID:        strconv.FormatInt(b.AccountID, 10),
+		SessionID:        b.SessionID,
+		VersionToken:     b.VersionToken,
+		PrevVersionToken: b.PrevVersionToken,
 	}
 	if b.Gen > 0 {
 		w.Gen = strconv.FormatInt(b.Gen, 10)
@@ -312,7 +337,7 @@ func (b OutboundSessionBinding) MarshalJSON() ([]byte, error) {
 	return json.Marshal(w)
 }
 
-// UnmarshalJSON 兼容精确十进制字符串与旧版精确整数 JSON 编码，拒绝小数、零值、控制字符及溢出。
+// UnmarshalJSON 兼容精确十进制字符串与旧版精确安全整数 JSON 编码，拒绝小数、零值、非 ASCII/空白/控制字符及溢出。
 func (b *OutboundSessionBinding) UnmarshalJSON(data []byte) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -344,6 +369,12 @@ func (b *OutboundSessionBinding) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("invalid gen: %w", err)
 		}
 	}
+	var verToken string
+	if verRaw, exists := raw["version_token"]; exists {
+		if err := json.Unmarshal(verRaw, &verToken); err != nil || !IsValidOutboundVersionToken(verToken) {
+			return errors.New("invalid version_token")
+		}
+	}
 	var prevAccID int64
 	if prevAccRaw, exists := raw["prev_account_id"]; exists {
 		prevAccID, err = parseStrictPositiveInt64JSON(prevAccRaw)
@@ -358,20 +389,32 @@ func (b *OutboundSessionBinding) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("invalid prev_gen: %w", err)
 		}
 	}
+	var prevVerToken string
+	if prevVerRaw, exists := raw["prev_version_token"]; exists {
+		if err := json.Unmarshal(prevVerRaw, &prevVerToken); err != nil || !IsValidOutboundVersionToken(prevVerToken) {
+			return errors.New("invalid prev_version_token")
+		}
+	}
 	b.AccountID = accID
 	b.SessionID = sid
 	b.Gen = gen
+	b.VersionToken = verToken
 	b.PrevAccountID = prevAccID
 	b.PrevGen = prevGen
+	b.PrevVersionToken = prevVerToken
 	return nil
 }
 
 // OutboundSessionResolveOptions 描述原子代次 CAS 状态机的输入选项。
 type OutboundSessionResolveOptions struct {
-	ForceRotate       bool
-	ExpectedAccountID int64
-	ExpectedGen       int64
-	// InitialGen 指定冷启动新建绑定时的起始代次（默认 1；直通模式绑定丢失且请求非全新单轮时为 2，
+	ForceRotate bool
+	// ExpectedAbsent 显式声明调用方在观察阶段观测到共享键缺失（与未做观察严格区分，R3-2）。
+	// 键已被其他并发冷启动请求写入不同账号或已发生轮换时，必须拒绝覆盖并返回 ErrOutboundSessionConflict。
+	ExpectedAbsent       bool
+	ExpectedAccountID    int64
+	ExpectedGen          int64
+	ExpectedVersionToken string
+	// InitialGen 指定冷启动新建绑定时的起始代次（默认 1；直通模式绑定丢失且请求非全新单轮或为 CountTokens 时为 2，
 	// 强制生成新随机 UUID v4 并进入已轮换非直通状态）。
 	InitialGen int64
 }
@@ -380,6 +423,7 @@ type OutboundSessionResolveOptions struct {
 type OutboundSessionResolution struct {
 	SessionID       string
 	Gen             int64
+	VersionToken    string
 	AccountSwitched bool
 }
 
@@ -449,17 +493,29 @@ func ResolveAndBindOutboundSessionInMemory(
 	if accountID <= 0 {
 		return nil, fmt.Errorf("invalid target account_id: %d", accountID)
 	}
+	if opts.ExpectedAccountID < 0 || opts.ExpectedGen < 0 {
+		return nil, fmt.Errorf("invalid outbound session CAS expectation: account=%d gen=%d", opts.ExpectedAccountID, opts.ExpectedGen)
+	}
+	if opts.ExpectedVersionToken != "" && !IsValidOutboundVersionToken(opts.ExpectedVersionToken) {
+		return nil, fmt.Errorf("invalid outbound session expected version_token")
+	}
+	if opts.ExpectedAbsent && (opts.ExpectedAccountID > 0 || opts.ExpectedGen > 0 || opts.ExpectedVersionToken != "") {
+		return nil, errors.New("conflicting outbound session CAS expectation: expected_absent with present expectation")
+	}
 	initialGen := opts.InitialGen
 	if initialGen <= 0 {
 		initialGen = 1
 	}
+	newVersionToken := generateRandomUUID()
 	if mu != nil {
 		mu.Lock()
 		defer mu.Unlock()
 	}
 
+	hasPresentExpectation := opts.ExpectedGen > 0 || opts.ExpectedVersionToken != ""
+
 	coldStart := func(fromCorrupt bool) (*OutboundSessionResolution, error) {
-		if opts.ExpectedGen > 0 {
+		if hasPresentExpectation {
 			return nil, ErrOutboundSessionConflict
 		}
 		sid := initialUUID
@@ -469,20 +525,20 @@ func ResolveAndBindOutboundSessionInMemory(
 			if !IsValidOutboundSessionID(sid) {
 				sid = generateRandomUUID()
 			}
-			if opts.ForceRotate || initialGen > 1 || fromCorrupt {
-				switched = true
-			}
+			switched = true
 		} else if !IsValidOutboundSessionID(sid) {
 			sid = generateRandomUUID()
 		}
 		store[sessionKey] = &OutboundSessionBinding{
-			AccountID: accountID,
-			SessionID: sid,
-			Gen:       initialGen,
+			AccountID:    accountID,
+			SessionID:    sid,
+			Gen:          initialGen,
+			VersionToken: newVersionToken,
 		}
 		return &OutboundSessionResolution{
 			SessionID:       sid,
 			Gen:             initialGen,
+			VersionToken:    newVersionToken,
 			AccountSwitched: switched,
 		}, nil
 	}
@@ -497,38 +553,83 @@ func ResolveAndBindOutboundSessionInMemory(
 	if storedGen == 0 {
 		storedGen = 1 // 兼容内存测试未显式填 Gen 的旧夹具
 	}
-	if existing.AccountID <= 0 || storedGen <= 0 || !IsValidOutboundSessionID(existing.SessionID) {
+	if existing.AccountID <= 0 || storedGen <= 0 || !IsValidOutboundSessionID(existing.SessionID) ||
+		(existing.VersionToken != "" && !IsValidOutboundVersionToken(existing.VersionToken)) ||
+		(existing.PrevVersionToken != "" && !IsValidOutboundVersionToken(existing.PrevVersionToken)) ||
+		existing.PrevAccountID < 0 || existing.PrevGen < 0 {
 		delete(store, sessionKey)
 		return coldStart(true)
 	}
 
+	ensureVersionToken := func() string {
+		if existing.Gen == 0 {
+			existing.Gen = storedGen
+		}
+		if existing.VersionToken == "" {
+			existing.VersionToken = newVersionToken
+		}
+		return existing.VersionToken
+	}
+
 	storedSID := existing.SessionID
-	if existing.AccountID == accountID && !opts.ForceRotate {
-		if opts.ExpectedGen == 0 || (storedGen == opts.ExpectedGen && (opts.ExpectedAccountID == 0 || opts.ExpectedAccountID == existing.AccountID)) {
-			if existing.Gen == 0 {
-				existing.Gen = 1
-			}
+	storedVer := existing.VersionToken
+
+	// 显式观察到键缺失（ExpectedAbsent=true），但此刻键已被其他并发冷启动请求写入（R3-2）：
+	//   - 若已写入同账号的初始冷启动绑定且未发生过轮换（prev 为空）且不降低 initialGen 保护，可安全收敛复用；
+	//   - 否则（不同账号如迟到 A 撞上 B/gen1、forceRotate、或已轮换）必须拒绝覆盖返回 ErrOutboundSessionConflict！
+	if opts.ExpectedAbsent {
+		if existing.AccountID == accountID && !opts.ForceRotate &&
+			existing.PrevAccountID == 0 && existing.PrevGen == 0 &&
+			(initialGen == 1 || storedGen == initialGen) {
+			finalVer := ensureVersionToken()
 			return &OutboundSessionResolution{
 				SessionID:       storedSID,
 				Gen:             storedGen,
+				VersionToken:    finalVer,
+				AccountSwitched: storedGen > 1,
+			}, nil
+		}
+		return nil, ErrOutboundSessionConflict
+	}
+
+	if existing.AccountID == accountID && !opts.ForceRotate {
+		genMatch := opts.ExpectedGen == 0 || storedGen == opts.ExpectedGen
+		accMatch := opts.ExpectedAccountID == 0 || existing.AccountID == opts.ExpectedAccountID
+		verMatch := opts.ExpectedVersionToken == "" || storedVer == opts.ExpectedVersionToken
+		if !hasPresentExpectation || (genMatch && accMatch && verMatch) {
+			finalVer := ensureVersionToken()
+			return &OutboundSessionResolution{
+				SessionID:       storedSID,
+				Gen:             storedGen,
+				VersionToken:    finalVer,
 				AccountSwitched: false,
 			}, nil
 		}
-		// 并发双请求同时执行 expectedAccount/expectedGen -> target 切换的收敛分支
-		if existing.PrevGen > 0 && existing.PrevAccountID > 0 &&
-			existing.PrevGen == opts.ExpectedGen && existing.PrevAccountID == opts.ExpectedAccountID {
+		// 并发双请求同时执行跨账号切换 expectedAccount/expectedGen/expectedVer -> target 的收敛分支（R3-2）：
+		// 严格要求 prev_account_id != account_id，禁止同账号强制 B->B 轮换后过时重试误命中收敛分支！
+		if existing.PrevAccountID > 0 && existing.PrevGen > 0 &&
+			existing.PrevAccountID != existing.AccountID &&
+			opts.ExpectedAccountID > 0 && opts.ExpectedGen > 0 &&
+			existing.PrevAccountID == opts.ExpectedAccountID &&
+			existing.PrevGen == opts.ExpectedGen &&
+			(opts.ExpectedVersionToken == "" || existing.PrevVersionToken == opts.ExpectedVersionToken) {
+			finalVer := ensureVersionToken()
 			return &OutboundSessionResolution{
 				SessionID:       storedSID,
 				Gen:             storedGen,
+				VersionToken:    finalVer,
 				AccountSwitched: true,
 			}, nil
 		}
 		return nil, ErrOutboundSessionConflict
 	}
 
-	// 换号或显式 forceRotate：校验期望代次与账号，拒绝迟到请求覆盖已生效的新绑定
-	if opts.ExpectedGen > 0 {
-		if storedGen != opts.ExpectedGen || (opts.ExpectedAccountID > 0 && existing.AccountID != opts.ExpectedAccountID) {
+	// 换号或显式 forceRotate：校验期望代次、账号与跨重建 version_token，拒绝迟到请求覆盖已生效的新绑定
+	if hasPresentExpectation {
+		genMatch := opts.ExpectedGen == 0 || storedGen == opts.ExpectedGen
+		accMatch := opts.ExpectedAccountID == 0 || existing.AccountID == opts.ExpectedAccountID
+		verMatch := opts.ExpectedVersionToken == "" || storedVer == opts.ExpectedVersionToken
+		if !genMatch || !accMatch || !verMatch {
 			return nil, ErrOutboundSessionConflict
 		}
 	}
@@ -545,16 +646,22 @@ func ResolveAndBindOutboundSessionInMemory(
 			nextSID = generateRandomUUID()
 		}
 	}
+	if newVersionToken == storedVer {
+		newVersionToken = generateRandomUUID()
+	}
 	store[sessionKey] = &OutboundSessionBinding{
-		AccountID:     accountID,
-		SessionID:     nextSID,
-		Gen:           nextGen,
-		PrevAccountID: existing.AccountID,
-		PrevGen:       storedGen,
+		AccountID:        accountID,
+		SessionID:        nextSID,
+		Gen:              nextGen,
+		VersionToken:     newVersionToken,
+		PrevAccountID:    existing.AccountID,
+		PrevGen:          storedGen,
+		PrevVersionToken: storedVer,
 	}
 	return &OutboundSessionResolution{
 		SessionID:       nextSID,
 		Gen:             nextGen,
+		VersionToken:    newVersionToken,
 		AccountSwitched: true,
 	}, nil
 }
@@ -573,7 +680,10 @@ func GetOutboundSessionBindingInMemory(mu *sync.Mutex, store map[string]*Outboun
 	if gen == 0 {
 		gen = 1
 	}
-	if b.AccountID <= 0 || gen <= 0 || !IsValidOutboundSessionID(b.SessionID) {
+	if b.AccountID <= 0 || gen <= 0 || !IsValidOutboundSessionID(b.SessionID) ||
+		(b.VersionToken != "" && !IsValidOutboundVersionToken(b.VersionToken)) ||
+		(b.PrevVersionToken != "" && !IsValidOutboundVersionToken(b.PrevVersionToken)) ||
+		b.PrevAccountID < 0 || b.PrevGen < 0 {
 		return nil
 	}
 	clone := *b
@@ -1293,15 +1403,16 @@ func (s *IdentityService) GetOutboundMessageOwner(ctx context.Context, apiKeyID 
 	return s.cache.GetOutboundMessageAccount(ctx, msgKey)
 }
 
-// RecordResponsesSessionAnchor 记录 Responses 响应 ID 到根会话键的映射（受 API Key 范围隔离，R2-6）。
-func (s *IdentityService) RecordResponsesSessionAnchor(ctx context.Context, apiKeyID int64, responseID, rootSessionKey string) {
+// RecordResponsesSessionAnchor 记录 Responses 响应 ID 到根会话键的映射（受 API Key 范围隔离，R2-6 / R3-6）。
+// 共享缓存写入失败时返回包裹 ErrOutboundSessionUnavailable 的错误，由调用方在暴露 response.id 前 fail-closed。
+func (s *IdentityService) RecordResponsesSessionAnchor(ctx context.Context, apiKeyID int64, responseID, rootSessionKey string) error {
 	if s == nil {
-		return
+		return nil
 	}
 	responseID = strings.TrimSpace(responseID)
 	rootSessionKey = strings.TrimSpace(rootSessionKey)
 	if responseID == "" || rootSessionKey == "" {
-		return
+		return nil
 	}
 	anchorKey := hashResponsesSessionAnchorKey(apiKeyID, responseID)
 	if s.cache == nil {
@@ -1311,11 +1422,13 @@ func (s *IdentityService) RecordResponsesSessionAnchor(ctx context.Context, apiK
 		}
 		s.localRespAnchors[anchorKey] = rootSessionKey
 		s.localSessionsMu.Unlock()
-		return
+		return nil
 	}
 	if err := s.cache.SetResponsesSessionAnchor(ctx, anchorKey, rootSessionKey, outboundSessionBindingTTL); err != nil {
-		logger.LegacyPrintf("service.identity", "Warning: failed to record responses session anchor: %v", err)
+		logger.LegacyPrintf("service.identity", "Error: failed to record responses session anchor: %v", err)
+		return fmt.Errorf("%w: record responses session anchor: %w", ErrOutboundSessionUnavailable, err)
 	}
+	return nil
 }
 
 // LookupResponsesSessionAnchor 按当前 API Key 范围反查 previous_response_id 对应的根会话键（R2-6）。
@@ -1372,6 +1485,7 @@ func (s *IdentityService) ResolveOutboundSessionIDWithOptions(
 		return OutboundSessionResolution{
 			SessionID:       generateRandomUUID(),
 			Gen:             initialGen,
+			VersionToken:    generateRandomUUID(),
 			AccountSwitched: opts.ForceRotate || initialGen > 1,
 		}, nil
 	}
@@ -1381,6 +1495,7 @@ func (s *IdentityService) ResolveOutboundSessionIDWithOptions(
 		return OutboundSessionResolution{
 			SessionID:       generateRandomUUID(),
 			Gen:             initialGen,
+			VersionToken:    generateRandomUUID(),
 			AccountSwitched: opts.ForceRotate || initialGen > 1,
 		}, nil
 	}
@@ -1420,7 +1535,7 @@ func (s *IdentityService) ResolveOutboundSessionIDWithOptions(
 		logger.LegacyPrintf("service.identity", "Error: failed to atomically resolve outbound session binding for account %d: %v", account.ID, err)
 		return OutboundSessionResolution{}, fmt.Errorf("%w: %w", ErrOutboundSessionUnavailable, err)
 	}
-	if res == nil || !IsValidOutboundSessionID(res.SessionID) {
+	if res == nil || !IsValidOutboundSessionID(res.SessionID) || !IsValidOutboundVersionToken(res.VersionToken) {
 		return OutboundSessionResolution{}, fmt.Errorf("%w: empty or invalid outbound session resolution", ErrOutboundSessionUnavailable)
 	}
 	if res.AccountSwitched {

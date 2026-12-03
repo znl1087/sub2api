@@ -138,6 +138,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	var forwardedBody []byte
 	var resp *http.Response
 	for retriedRotatedToken := false; ; {
+		if retriedRotatedToken {
+			invalidateClaudeOAuthAttemptSessionForRetry(c)
+		}
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()

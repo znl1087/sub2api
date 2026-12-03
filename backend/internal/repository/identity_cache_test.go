@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,17 +74,21 @@ func TestIdentityCache_OutboundSessionBinding(t *testing.T) {
 		sidA3 = "55555555-5555-4555-8555-555555555555"
 	)
 
-	// 1. Cold start: creates {account_id: "11", session_id: sidA1, gen: "1"}, switched=false
+	// 1. Cold start: creates {account_id: "11", session_id: sidA1, gen: "1", version_token: ...}, switched=false
 	res, err := cache.ResolveAndBindOutboundSession(ctx, "sesshash1", 11, sidA1, sidA2, service.OutboundSessionResolveOptions{}, time.Hour)
 	require.NoError(t, err)
-	require.Equal(t, &service.OutboundSessionResolution{SessionID: sidA1, Gen: 1, AccountSwitched: false}, res)
+	require.Equal(t, sidA1, res.SessionID)
+	require.Equal(t, int64(1), res.Gen)
+	require.False(t, res.AccountSwitched)
+	require.True(t, service.IsValidOutboundVersionToken(res.VersionToken))
+	ver1 := res.VersionToken
 	require.Greater(t, mr.TTL(outboundSessionKey("sesshash1")), 50*time.Minute)
 
-	// 2. Same account without forceRotate: EXPIRE only (no JSON overwrite), gen stays 1, switched=false
+	// 2. Same account without forceRotate: EXPIRE only (no JSON overwrite), gen stays 1, version_token stays ver1, switched=false
 	mr.FastForward(30 * time.Minute)
 	res, err = cache.ResolveAndBindOutboundSession(ctx, "sesshash1", 11, sidA2, sidB1, service.OutboundSessionResolveOptions{}, 0)
 	require.NoError(t, err)
-	require.Equal(t, &service.OutboundSessionResolution{SessionID: sidA1, Gen: 1, AccountSwitched: false}, res)
+	require.Equal(t, &service.OutboundSessionResolution{SessionID: sidA1, Gen: 1, VersionToken: ver1, AccountSwitched: false}, res)
 	require.Greater(t, mr.TTL(outboundSessionKey("sesshash1")), 23*time.Hour)
 
 	// 3. Concurrent A->B: two goroutines simultaneously resolve for account 22 -> BOTH get the exact same sid_B and gen==2!
@@ -117,18 +122,30 @@ func TestIdentityCache_OutboundSessionBinding(t *testing.T) {
 	require.Equal(t, int64(22), stored.AccountID)
 	require.Equal(t, results[0].SessionID, stored.SessionID)
 	require.Equal(t, int64(2), stored.Gen)
+	require.Equal(t, results[0].VersionToken, stored.VersionToken)
+	require.NotEqual(t, ver1, stored.VersionToken)
 	require.Equal(t, int64(11), stored.PrevAccountID)
 	require.Equal(t, int64(1), stored.PrevGen)
+	require.Equal(t, ver1, stored.PrevVersionToken)
 
-	// 4. Switch back B->A: gen increments to 3, brand new sidA3, switched=true
+	// 4. Switch back B->A: gen increments to 3, brand new sidA3 & new version_token, switched=true
 	res, err = cache.ResolveAndBindOutboundSession(ctx, "sesshash1", 11, sidA1, sidA3, service.OutboundSessionResolveOptions{}, time.Hour)
 	require.NoError(t, err)
-	require.Equal(t, &service.OutboundSessionResolution{SessionID: sidA3, Gen: 3, AccountSwitched: true}, res)
+	require.Equal(t, sidA3, res.SessionID)
+	require.Equal(t, int64(3), res.Gen)
+	require.True(t, res.AccountSwitched)
+	require.True(t, service.IsValidOutboundVersionToken(res.VersionToken))
+	require.NotEqual(t, stored.VersionToken, res.VersionToken)
+	ver3 := res.VersionToken
 
-	// 5. Explicit forceRotate on same account increments gen to 4 and rotates
+	// 5. Explicit forceRotate on same account increments gen to 4 and rotates sid & version_token
 	res, err = cache.ResolveAndBindOutboundSession(ctx, "sesshash1", 11, sidA1, sidA2, service.OutboundSessionResolveOptions{ForceRotate: true}, time.Hour)
 	require.NoError(t, err)
-	require.Equal(t, &service.OutboundSessionResolution{SessionID: sidA2, Gen: 4, AccountSwitched: true}, res)
+	require.Equal(t, sidA2, res.SessionID)
+	require.Equal(t, int64(4), res.Gen)
+	require.True(t, res.AccountSwitched)
+	require.True(t, service.IsValidOutboundVersionToken(res.VersionToken))
+	require.NotEqual(t, ver3, res.VersionToken)
 }
 
 func TestIdentityCache_B1_DualIdentityServiceInstancesAndInterleavedRefresh(t *testing.T) {
@@ -539,7 +556,8 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 		require.True(t, rLegacy.AccountSwitched)
 	})
 
-	// R2-4 (3): Legacy numeric record missing gen migrates cleanly to string format; complete legacy safe numeric record retains JSON on refresh.
+	// R2-4 (3) & R3-3: Valid legacy numeric records (missing gen / missing version_token) migrate immediately
+	// to canonical string JSON with version_token; already-canonical string records refresh via EXPIRE only.
 	t.Run("R2_4_LegacyMissingGenMigratesAndSafeLegacyRefreshes", func(t *testing.T) {
 		scopeMissingGen := t.Name() + "_missing_gen"
 		keyMissing := outboundSessionKey(scopeMissingGen)
@@ -547,28 +565,324 @@ func runOutboundSessionR2Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 
 		got, err := cacheA.ResolveAndBindOutboundSession(ctx, scopeMissingGen, 11, sidA2, sidB1, service.OutboundSessionResolveOptions{}, time.Hour)
 		require.NoError(t, err)
-		require.Equal(t, &service.OutboundSessionResolution{SessionID: sidA1, Gen: 1, AccountSwitched: false}, got)
+		require.Equal(t, sidA1, got.SessionID)
+		require.Equal(t, int64(1), got.Gen)
+		require.False(t, got.AccountSwitched)
+		require.True(t, service.IsValidOutboundVersionToken(got.VersionToken))
 
 		migratedRaw, err := rdbA.Get(ctx, keyMissing).Result()
 		require.NoError(t, err)
 		require.Contains(t, migratedRaw, `"account_id":"11"`)
 		require.Contains(t, migratedRaw, `"gen":"1"`)
+		require.Contains(t, migratedRaw, `"version_token":"`+got.VersionToken+`"`)
 		var decoded service.OutboundSessionBinding
 		require.NoError(t, json.Unmarshal([]byte(migratedRaw), &decoded))
 		require.Equal(t, int64(11), decoded.AccountID)
 		require.Equal(t, sidA1, decoded.SessionID)
 		require.Equal(t, int64(1), decoded.Gen)
+		require.Equal(t, got.VersionToken, decoded.VersionToken)
 
-		// Safe numeric record with gen present: same-account refresh retains original JSON bytes and extends TTL.
-		scopeComplete := t.Name() + "_complete"
-		keyComplete := outboundSessionKey(scopeComplete)
-		rawComplete := `{ "account_id":11, "session_id":"` + sidA1 + `", "gen":2, "unknown":"escaped \" quote \\ backslash" }`
-		require.NoError(t, rdbA.Set(ctx, keyComplete, rawComplete, time.Minute).Err())
-		got2, err := cacheA.ResolveAndBindOutboundSession(ctx, scopeComplete, 11, sidA2, sidB1, service.OutboundSessionResolveOptions{}, time.Hour)
+		// Safe legacy numeric record with gen present (and escaped unknown field): migrated cleanly to canonical string JSON + version_token.
+		scopeLegacyComplete := t.Name() + "_complete_legacy"
+		keyLegacyComplete := outboundSessionKey(scopeLegacyComplete)
+		rawLegacyComplete := `{ "account_id":11, "session_id":"` + sidA1 + `", "gen":2, "unknown":"escaped \" quote \\ backslash" }`
+		require.NoError(t, rdbA.Set(ctx, keyLegacyComplete, rawLegacyComplete, time.Minute).Err())
+		got2, err := cacheA.ResolveAndBindOutboundSession(ctx, scopeLegacyComplete, 11, sidA2, sidB1, service.OutboundSessionResolveOptions{}, time.Hour)
 		require.NoError(t, err)
-		require.Equal(t, &service.OutboundSessionResolution{SessionID: sidA1, Gen: 2, AccountSwitched: false}, got2)
-		require.Equal(t, rawComplete, rdbA.Get(ctx, keyComplete).Val())
-		require.Greater(t, rdbA.TTL(ctx, keyComplete).Val(), 55*time.Minute)
+		require.Equal(t, sidA1, got2.SessionID)
+		require.Equal(t, int64(2), got2.Gen)
+		require.False(t, got2.AccountSwitched)
+		require.True(t, service.IsValidOutboundVersionToken(got2.VersionToken))
+		migratedCompleteRaw := rdbA.Get(ctx, keyLegacyComplete).Val()
+		require.Contains(t, migratedCompleteRaw, `"account_id":"11"`)
+		require.Contains(t, migratedCompleteRaw, `"gen":"2"`)
+		require.Contains(t, migratedCompleteRaw, `"version_token":"`+got2.VersionToken+`"`)
+		require.Greater(t, rdbA.TTL(ctx, keyLegacyComplete).Val(), 55*time.Minute)
+
+		// Already-canonical string record with version_token: same-account refresh does EXPIRE only without rewriting JSON bytes.
+		scopeCanonical := t.Name() + "_canonical"
+		keyCanonical := outboundSessionKey(scopeCanonical)
+		rawCanonical := `{ "account_id":"11", "session_id":"` + sidA1 + `", "gen":"2", "version_token":"v-fixed-token", "unknown":"escaped \" quote \\ backslash" }`
+		require.NoError(t, rdbA.Set(ctx, keyCanonical, rawCanonical, time.Minute).Err())
+		got3, err := cacheA.ResolveAndBindOutboundSession(ctx, scopeCanonical, 11, sidA2, sidB1, service.OutboundSessionResolveOptions{
+			ExpectedAccountID:    11,
+			ExpectedGen:          2,
+			ExpectedVersionToken: "v-fixed-token",
+		}, time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, &service.OutboundSessionResolution{SessionID: sidA1, Gen: 2, VersionToken: "v-fixed-token", AccountSwitched: false}, got3)
+		require.Equal(t, rawCanonical, rdbA.Get(ctx, keyCanonical).Val())
+		require.Greater(t, rdbA.TTL(ctx, keyCanonical).Val(), 55*time.Minute)
+	})
+}
+
+func runOutboundSessionR3Suite(t *testing.T, rdbA, rdbB *redis.Client) {
+	t.Helper()
+	ctx := context.Background()
+	cacheA := NewIdentityCache(rdbA)
+	cacheB := NewIdentityCache(rdbB)
+
+	const (
+		sid1 = "11111111-1111-4111-8111-111111111111"
+		sid2 = "22222222-2222-4222-8222-222222222222"
+		sid3 = "33333333-3333-4333-8333-333333333333"
+		sid4 = "44444444-4444-4444-8444-444444444444"
+	)
+
+	// R3-2 (1): Dual cold-start miss -> B writes gen1 first -> delayed A with ExpectedAbsent=true conflicts;
+	// concurrent same-account B with ExpectedAbsent=true safely converges to B/gen1.
+	t.Run("R3_2_DualColdStartExpectedAbsentRejectsCrossAccountAndConvergesSameAccount", func(t *testing.T) {
+		scope := t.Name()
+		obsA, err := cacheA.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.Nil(t, obsA)
+		obsB, err := cacheB.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.Nil(t, obsB)
+
+		// B wins cold start with ExpectedAbsent=true
+		resB1, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 202, sid1, sid2, service.OutboundSessionResolveOptions{
+			ExpectedAbsent: true,
+		}, time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), resB1.Gen)
+		require.Equal(t, sid1, resB1.SessionID)
+		require.False(t, resB1.AccountSwitched)
+		require.True(t, service.IsValidOutboundVersionToken(resB1.VersionToken))
+
+		// Delayed A with ExpectedAbsent=true MUST be rejected (never clobber B/gen1 into A/gen2)!
+		_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 101, sid3, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAbsent: true,
+		}, time.Hour)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+
+		stored, err := cacheA.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		require.Equal(t, int64(202), stored.AccountID)
+		require.Equal(t, int64(1), stored.Gen)
+		require.Equal(t, sid1, stored.SessionID)
+		require.Equal(t, resB1.VersionToken, stored.VersionToken)
+
+		// Second concurrent B with ExpectedAbsent=true and !ForceRotate converges safely to B/gen1!
+		resB2, err := cacheA.ResolveAndBindOutboundSession(ctx, scope, 202, sid3, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAbsent: true,
+		}, time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, resB1, resB2)
+	})
+
+	// R3-2 (2): A/gen1(V1) expires and is recreated as A/gen1(V2) -> stale pre-expiry request carrying (A, 1, V1)
+	// MUST conflict both when attempting A->B switch and when trying to converge onto post-expiry A->B switch.
+	t.Run("R3_2_RecreatedBindingVersionTokenRejectsPreExpiryRequest", func(t *testing.T) {
+		scope := t.Name()
+		key := outboundSessionKey(scope)
+
+		first, err := cacheA.ResolveAndBindOutboundSession(ctx, scope, 101, sid1, sid2, service.OutboundSessionResolveOptions{}, time.Minute)
+		require.NoError(t, err)
+		before, err := cacheA.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.NotNil(t, before)
+		require.Equal(t, first.VersionToken, before.VersionToken)
+
+		// Simulate key expiration & recreation as a brand-new A/gen1(V2)
+		require.NoError(t, rdbA.Del(ctx, key).Err())
+		recreated, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 101, sid2, sid3, service.OutboundSessionResolveOptions{}, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), recreated.Gen)
+		require.NotEqual(t, first.SessionID, recreated.SessionID)
+		require.NotEqual(t, first.VersionToken, recreated.VersionToken)
+
+		// Pre-expiry request holding (A, 1, V1) trying to switch to B MUST conflict!
+		_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 202, sid3, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAccountID:    before.AccountID,
+			ExpectedGen:          before.Gen,
+			ExpectedVersionToken: before.VersionToken,
+		}, time.Minute)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+
+		// Redis still holds recreated A/gen1(V2) untouched
+		after, err := cacheB.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.Equal(t, int64(101), after.AccountID)
+		require.Equal(t, recreated.SessionID, after.SessionID)
+		require.Equal(t, recreated.VersionToken, after.VersionToken)
+
+		// Even after valid post-expiry switch A/gen1(V2) -> B/gen2(V3), stale pre-expiry (A, 1, V1) -> B MUST NOT converge!
+		switched, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 202, sid3, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAccountID:    after.AccountID,
+			ExpectedGen:          after.Gen,
+			ExpectedVersionToken: after.VersionToken,
+		}, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), switched.Gen)
+		require.True(t, switched.AccountSwitched)
+
+		_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 202, sid3, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAccountID:    before.AccountID,
+			ExpectedGen:          before.Gen,
+			ExpectedVersionToken: before.VersionToken,
+		}, time.Minute)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+	})
+
+	// R3-2 (3): Forced same-account rotation B/gen2 -> B/gen3 saves prev_account=B; stale B/gen2 -> B retry
+	// MUST NOT match the cross-account convergence branch and MUST return ErrOutboundSessionConflict.
+	t.Run("R3_2_ForcedSameAccountRotationDisallowsStaleConvergence", func(t *testing.T) {
+		scope := t.Name()
+		b1, err := cacheA.ResolveAndBindOutboundSession(ctx, scope, 202, sid1, sid2, service.OutboundSessionResolveOptions{}, time.Minute)
+		require.NoError(t, err)
+		bObs, err := cacheA.GetOutboundSessionBinding(ctx, scope)
+		require.NoError(t, err)
+		require.NotNil(t, bObs)
+
+		b2, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 202, sid2, sid3, service.OutboundSessionResolveOptions{
+			ForceRotate:          true,
+			ExpectedAccountID:    bObs.AccountID,
+			ExpectedGen:          bObs.Gen,
+			ExpectedVersionToken: bObs.VersionToken,
+		}, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), b2.Gen)
+		require.NotEqual(t, b1.SessionID, b2.SessionID)
+		require.NotEqual(t, b1.VersionToken, b2.VersionToken)
+
+		// Stale B/gen1 retry MUST conflict (both with and without ExpectedVersionToken)
+		_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 202, sid3, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAccountID:    bObs.AccountID,
+			ExpectedGen:          bObs.Gen,
+			ExpectedVersionToken: bObs.VersionToken,
+		}, time.Minute)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+
+		_, err = cacheA.ResolveAndBindOutboundSession(ctx, scope, 202, sid3, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAccountID: bObs.AccountID,
+			ExpectedGen:       bObs.Gen,
+		}, time.Minute)
+		require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+	})
+
+	// R3-2 (4): Normal concurrent A/gen1(V1) -> B still converges cleanly, and valid bounce-back B/gen2(V2) -> A/gen3(V3) succeeds.
+	t.Run("R3_2_CrossAccountConcurrentConvergenceAndValidBounceBack", func(t *testing.T) {
+		scope := t.Name()
+		a1, err := cacheA.ResolveAndBindOutboundSession(ctx, scope, 101, sid1, sid2, service.OutboundSessionResolveOptions{}, time.Minute)
+		require.NoError(t, err)
+
+		optsFromA := service.OutboundSessionResolveOptions{
+			ExpectedAccountID:    101,
+			ExpectedGen:          a1.Gen,
+			ExpectedVersionToken: a1.VersionToken,
+		}
+		b2First, err := cacheA.ResolveAndBindOutboundSession(ctx, scope, 202, sid1, sid2, optsFromA, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), b2First.Gen)
+		require.True(t, b2First.AccountSwitched)
+
+		b2Second, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 202, sid1, sid3, optsFromA, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, b2First, b2Second, "concurrent A/gen1(V1)->B must converge to identical B/gen2(V2)")
+
+		a3, err := cacheA.ResolveAndBindOutboundSession(ctx, scope, 101, sid1, sid4, service.OutboundSessionResolveOptions{
+			ExpectedAccountID:    202,
+			ExpectedGen:          b2First.Gen,
+			ExpectedVersionToken: b2First.VersionToken,
+		}, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, int64(3), a3.Gen)
+		require.True(t, a3.AccountSwitched)
+		require.Equal(t, sid4, a3.SessionID)
+		require.NotEqual(t, b2First.VersionToken, a3.VersionToken)
+	})
+
+	// R3-3: Unicode whitespace SID (U+00A0), double-rounded fractional gen (1.00000000000000001),
+	// scientific notation, unsafe legacy numbers, overlong SID, bad version_token, and JSON array
+	// MUST NEVER receive EXPIRE and MUST heal cleanly without trapping in 503.
+	t.Run("R3_3_InvalidSIDAndNonIntegerRawLiteralsNeverRenewAndHeal", func(t *testing.T) {
+		const shortTTL = 30 * time.Second
+		const renewTTL = 8 * time.Minute
+		longSID := strings.Repeat("a", 129)
+
+		invalidCases := map[string]string{
+			"unicode_nbsp_sid":                 `{"account_id":"101","session_id":"\u00a0","gen":"1"}`,
+			"unicode_ideographic_space_sid":    `{"account_id":"101","session_id":"\u3000","gen":"1"}`,
+			"unicode_mixed_sid":                `{"account_id":"101","session_id":"abc\u00a0def","gen":"1"}`,
+			"overlong_sid_129":                 `{"account_id":"101","session_id":"` + longSID + `","gen":"1"}`,
+			"fraction_below_double_resolution": `{"account_id":"101","session_id":"` + sid1 + `","gen":1.00000000000000001}`,
+			"fraction_point_zero":              `{"account_id":"101","session_id":"` + sid1 + `","gen":1.0}`,
+			"scientific_notation_gen":          `{"account_id":"101","session_id":"` + sid1 + `","gen":1e0}`,
+			"fractional_gen_1_5":               `{"account_id":"101","session_id":"` + sid1 + `","gen":1.5}`,
+			"unicode_escaped_key_bad_gen":      `{"account_id":"101","session_id":"` + sid1 + `","\u0067en":1.00000000000000001}`,
+			"unsafe_legacy_number":             `{"account_id":9007199254740993,"session_id":"` + sid1 + `","gen":"1"}`,
+			"overflow_int64_account":           `{"account_id":"9223372036854775808","session_id":"` + sid1 + `","gen":"1"}`,
+			"invalid_version_token_nbsp":       `{"account_id":"101","session_id":"` + sid1 + `","gen":"1","version_token":"\u00a0"}`,
+			"json_array_instead_of_object":     `["101","` + sid1 + `","1"]`,
+			"null_gen":                         `{"account_id":"101","session_id":"` + sid1 + `","gen":null}`,
+		}
+		for name, raw := range invalidCases {
+			t.Run(name, func(t *testing.T) {
+				scope := t.Name()
+				key := outboundSessionKey(scope)
+
+				// Case A: With present expectation -> atomically DELeted (never EXPIREd) and returns Conflict
+				require.NoError(t, rdbA.Set(ctx, key, raw, shortTTL).Err())
+				_, err := cacheA.ResolveAndBindOutboundSession(ctx, scope, 101, sid2, sid3, service.OutboundSessionResolveOptions{
+					ExpectedAccountID: 101,
+					ExpectedGen:       1,
+				}, renewTTL)
+				require.ErrorIs(t, err, service.ErrOutboundSessionConflict)
+				require.Equal(t, int64(0), rdbA.Exists(ctx, key).Val(), "corrupt binding must be DELeted, never renewed")
+
+				// Case B: Unobserved -> atomically replaced with fresh clean canonical binding decodable by Go
+				require.NoError(t, rdbA.Set(ctx, key, raw, shortTTL).Err())
+				healed, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 101, sid2, sid3, service.OutboundSessionResolveOptions{}, renewTTL)
+				require.NoError(t, err)
+				require.Equal(t, sid3, healed.SessionID)
+				require.Equal(t, int64(1), healed.Gen)
+				require.True(t, healed.AccountSwitched)
+				require.True(t, service.IsValidOutboundVersionToken(healed.VersionToken))
+
+				gotRaw, err := rdbA.Get(ctx, key).Result()
+				require.NoError(t, err)
+				require.NotEqual(t, raw, gotRaw, "malformed value must be replaced before TTL renewal")
+				require.Greater(t, rdbA.TTL(ctx, key).Val(), shortTTL)
+
+				binding, err := cacheA.GetOutboundSessionBinding(ctx, scope)
+				require.NoError(t, err)
+				require.NotNil(t, binding)
+				require.Equal(t, int64(101), binding.AccountID)
+				require.Equal(t, healed.SessionID, binding.SessionID)
+				require.Equal(t, healed.VersionToken, binding.VersionToken)
+			})
+		}
+
+		// Valid legacy numeric with nested/escaped decoy "gen":1.5 inside unknown field still migrates cleanly!
+		t.Run("valid_legacy_with_nested_and_escaped_decoys_migrates_cleanly", func(t *testing.T) {
+			scope := t.Name()
+			key := outboundSessionKey(scope)
+			raw := `{"unknown":"\"gen\":1.5","nested":{"gen":1.5,"arr":[1,2]},"account_id":9007199254740991,"session_id":"` + sid1 + `"}`
+			require.NoError(t, rdbA.Set(ctx, key, raw, shortTTL).Err())
+			before, err := cacheA.GetOutboundSessionBinding(ctx, scope)
+			require.NoError(t, err)
+			require.NotNil(t, before)
+			require.Equal(t, int64(9007199254740991), before.AccountID)
+			require.Equal(t, int64(1), before.Gen)
+
+			res, err := cacheB.ResolveAndBindOutboundSession(ctx, scope, 9007199254740991, sid2, sid3, service.OutboundSessionResolveOptions{
+				ExpectedAccountID: before.AccountID,
+				ExpectedGen:       before.Gen,
+			}, renewTTL)
+			require.NoError(t, err)
+			require.Equal(t, sid1, res.SessionID)
+			require.Equal(t, int64(1), res.Gen)
+			require.False(t, res.AccountSwitched)
+			require.True(t, service.IsValidOutboundVersionToken(res.VersionToken))
+
+			migrated, err := rdbA.Get(ctx, key).Result()
+			require.NoError(t, err)
+			require.Contains(t, migrated, `"account_id":"9007199254740991"`)
+			require.Contains(t, migrated, `"gen":"1"`)
+			require.Contains(t, migrated, `"version_token":"`+res.VersionToken+`"`)
+		})
 	})
 }
 
@@ -581,6 +895,7 @@ func TestIdentityCache_R2_3_And_R2_4_Miniredis(t *testing.T) {
 		_ = rdbB.Close()
 	})
 	runOutboundSessionR2Suite(t, rdbA, rdbB)
+	runOutboundSessionR3Suite(t, rdbA, rdbB)
 }
 
 func TestIdentityCache_R2_3_And_R2_4_RealRedisSocket(t *testing.T) {
@@ -596,4 +911,5 @@ func TestIdentityCache_R2_3_And_R2_4_RealRedisSocket(t *testing.T) {
 	})
 	require.NoError(t, rdbA.Ping(context.Background()).Err())
 	runOutboundSessionR2Suite(t, rdbA, rdbB)
+	runOutboundSessionR3Suite(t, rdbA, rdbB)
 }

@@ -18,9 +18,6 @@ import (
 // 27082B，opus-5-5 只有 6740B；4-5 代与 5 代 tools 也不同），所以取模板时必须带上
 // 出站模型 ID，走 profile.PromptForModel 的族匹配。
 
-// claudeVersionPromptBillingPrefix 标识 system[0] 的 billing 头块。
-const claudeVersionPromptBillingPrefix = "x-anthropic-billing-header"
-
 // applyClaudeVersionSystemPrompt 用账号版本的快照覆盖 system 里的身份句与主 prompt。
 //
 // 只处理"已经是 Claude Code 形状"的 body（含 billing 头块，或 system 直接是字符串）：
@@ -187,6 +184,6 @@ func claudeVersionToolsFor(profile claude.VersionProfile, modelID string) (strin
 }
 
 func isClaudeVersionBillingBlock(text string) bool {
-	return len(text) >= len(claudeVersionPromptBillingPrefix) &&
-		text[:len(claudeVersionPromptBillingPrefix)] == claudeVersionPromptBillingPrefix
+	_, ok := hasBillingHeaderPrefixBoundary(text)
+	return ok
 }

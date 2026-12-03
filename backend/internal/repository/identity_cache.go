@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -105,14 +106,16 @@ func (c *identityCache) SetMaskedSessionID(ctx context.Context, accountID int64,
 	return c.rdb.Set(ctx, key, sessionID, maskedSessionTTL).Err()
 }
 
-// resolveAndBindOutboundSessionScript 单条原子 Redis Lua 脚本实现代次 CAS 状态机与全宽 int64 精确字符串存储：
+// resolveAndBindOutboundSessionScript 单条原子 Redis Lua 脚本实现代次 CAS 状态机、跨重建 version_token
+// 与全宽 int64 精确字符串存储（R2-3 / R2-4 / R3-2 / R3-3）：
 //   - 所有整型字段（account_id / gen / prev_account_id / prev_gen）全部以精确十进制正整数字符串保存与比较，
 //     在纯字符串上校验范围（<= 9223372036854775807）与 +1 递增，彻底消除 IEEE-754 double 精度丢失；
-//   - 兼容旧版安全整数范围内（1..2^53-1）的数值型记录与缺失 gen 的旧记录；
-//   - 续期 EXPIRE 之前必须完整校验全部字段；任何损坏记录（坏 JSON、小数 gen、空白/控制字符 sid、
-//     超界旧数值）严禁 EXPIRE，原子 DEL 后按有界失效重建或返回冲突；
-//   - 支持 expectedAccountID / expectedGen 代次 CAS：拒绝迟到请求覆盖已生效的新账号绑定，
-//     拒绝过时 B->B 重试复用旧代次，并让并发双请求同时 A/gen1 -> B 收敛到同一个 B/gen2 且均知晓 switched=true。
+//   - 对旧版数值 JSON 字段同时校验原始 JSON 顶层 token 必须为纯十进制正整数（拒绝 1.00000000000000001 / 1e0 / 1.5 等），
+//     并在续期/命中时立即规范化重写为字符串 JSON + version_token；
+//   - session_id 与 version_token 统一采用与 Go 字节级等价的 1..128 纯可打印非空白 ASCII（0x21..0x7e）校验，
+//     彻底拒绝 U+00A0 等 Unicode 空白与控制字符；
+//   - 续期 EXPIRE 之前必须完整校验全部字段；任何损坏记录严禁 EXPIRE，原子 DEL 后按有界失效重建或返回冲突；
+//   - 支持显式空观察 expectedAbsent、跨重建唯一 version_token（与 prev_version_token）及严格跨账号收敛（prev_account_id ~= account_id）。
 var resolveAndBindOutboundSessionScript = redis.NewScript(`
 local key = KEYS[1]
 local targetAcc = ARGV[1]
@@ -123,6 +126,10 @@ local ttl = tonumber(ARGV[5])
 local expectedAcc = ARGV[6] or ""
 local expectedGen = ARGV[7] or ""
 local initialGen = ARGV[8] or "1"
+local newVer = ARGV[9] or ""
+local expectedAbsent = ARGV[10] == "1"
+local expectedVer = ARGV[11] or ""
+local altVer = ARGV[12] or ""
 
 if not ttl or ttl <= 0 then
 	ttl = 86400
@@ -175,44 +182,180 @@ local function inc_pos_int64_str(s)
 	return table.concat(digits)
 end
 
-local function is_valid_session_id(s)
-	if type(s) ~= "string" or s == "" then
+-- 与 Go IsValidOutboundSessionID / IsValidOutboundVersionToken 字节级等价：
+-- 仅允许长度 1..128 的纯可打印非空白 ASCII（0x21..0x7e），拒绝所有 ASCII/Unicode 空白（含 U+00A0）及控制字符。
+local function is_valid_ascii_token(s)
+	if type(s) ~= "string" then
 		return false
 	end
-	local trimmed = string.match(s, "^%s*(.-)%s*$")
-	if not trimmed or trimmed == "" or trimmed ~= s then
+	local n = #s
+	if n < 1 or n > 128 then
 		return false
 	end
-	if string.match(s, "[%c]") then
-		return false
+	for i = 1, n do
+		local b = string.byte(s, i)
+		if b < 33 or b > 126 then
+			return false
+		end
 	end
 	return true
 end
 
-local function parse_pos_int64_field(v, missing_default)
-	if v == nil then
-		if missing_default ~= nil then
-			return missing_default, true
+local function skip_json_ws(s, i, n)
+	while i <= n do
+		local b = string.byte(s, i)
+		if b == 32 or b == 9 or b == 10 or b == 13 then
+			i = i + 1
+		else
+			break
 		end
-		return nil, false
+	end
+	return i
+end
+
+local function scan_json_string(s, i, n)
+	if i > n or string.byte(s, i) ~= 34 then
+		return nil
+	end
+	i = i + 1
+	while i <= n do
+		local b = string.byte(s, i)
+		if b == 92 then
+			i = i + 2
+		elseif b == 34 then
+			return i + 1
+		else
+			i = i + 1
+		end
+	end
+	return nil
+end
+
+local function scan_json_value(s, i, n)
+	if i > n then
+		return nil, nil
+	end
+	local start = i
+	local b = string.byte(s, i)
+	if b == 34 then
+		local next_i = scan_json_string(s, i, n)
+		if not next_i then
+			return nil, nil
+		end
+		return string.sub(s, start, next_i - 1), next_i
+	elseif b == 123 or b == 91 then
+		local depth = 0
+		while i <= n do
+			local ch = string.byte(s, i)
+			if ch == 34 then
+				local next_i = scan_json_string(s, i, n)
+				if not next_i then
+					return nil, nil
+				end
+				i = next_i
+			else
+				if ch == 123 or ch == 91 then
+					depth = depth + 1
+				elseif ch == 125 or ch == 93 then
+					depth = depth - 1
+					if depth == 0 then
+						return string.sub(s, start, i), i + 1
+					end
+				end
+				i = i + 1
+			end
+		end
+		return nil, nil
+	else
+		while i <= n do
+			local ch = string.byte(s, i)
+			if ch == 44 or ch == 125 or ch == 93 or ch == 32 or ch == 9 or ch == 10 or ch == 13 then
+				break
+			end
+			i = i + 1
+		end
+		if i == start then
+			return nil, nil
+		end
+		return string.sub(s, start, i - 1), i
+	end
+end
+
+-- 提取顶层 JSON 对象的字段原始字面量（支持转义引号、嵌套对象/数组及 \uXXXX 键名，拒绝数组 []）。
+local function extract_top_level_json_fields(s)
+	local n = #s
+	local i = skip_json_ws(s, 1, n)
+	if i > n or string.byte(s, i) ~= 123 then
+		return nil
+	end
+	i = skip_json_ws(s, i + 1, n)
+	local fields = {}
+	if i <= n and string.byte(s, i) == 125 then
+		return fields
+	end
+	while i <= n do
+		local key_end = scan_json_string(s, i, n)
+		if not key_end then
+			return nil
+		end
+		local key_ok, key_name = pcall(cjson.decode, string.sub(s, i, key_end - 1))
+		if not key_ok or type(key_name) ~= "string" then
+			return nil
+		end
+		i = skip_json_ws(s, key_end, n)
+		if i > n or string.byte(s, i) ~= 58 then
+			return nil
+		end
+		i = skip_json_ws(s, i + 1, n)
+		local raw_val, next_i = scan_json_value(s, i, n)
+		if not raw_val then
+			return nil
+		end
+		fields[key_name] = raw_val
+		i = skip_json_ws(s, next_i, n)
+		if i > n then
+			return nil
+		end
+		local sep = string.byte(s, i)
+		if sep == 125 then
+			return fields
+		elseif sep == 44 then
+			i = skip_json_ws(s, i + 1, n)
+		else
+			return nil
+		end
+	end
+	return nil
+end
+
+local function parse_pos_int64_field(v, raw_val, missing_default)
+	if v == nil then
+		if raw_val ~= nil then
+			-- 显式 JSON null（如 "gen":null）：一律按损坏字段拒绝
+			return nil, false, false
+		end
+		if missing_default ~= nil then
+			return missing_default, true, true
+		end
+		return nil, false, false
 	end
 	if type(v) == "string" then
 		if is_valid_pos_int64_str(v) then
-			return v, true
+			return v, true, false
 		end
-		return nil, false
+		return nil, false, false
 	end
 	if type(v) == "number" then
-		-- 仅在 IEEE-754 double 安全正整数范围 [1, 2^53-1] 内无损迁移旧数值记录
-		if v >= 1 and v <= 9007199254740991 and math.floor(v) == v then
-			local s = string.format("%.0f", v)
-			if is_valid_pos_int64_str(s) then
-				return s, true
-			end
+		-- 严禁仅凭 IEEE-754 double 判断旧数值字段：必须校验原始 JSON 顶层字面量为纯正整数，
+		-- 拒绝 1.00000000000000001 / 1.0 / 1e0 / 1.5 等非整数字面量，并限制在安全整数范围 [1, 2^53-1] 内。
+		if raw_val ~= nil and is_valid_pos_int64_str(raw_val) and
+			v >= 1 and v <= 9007199254740991 and math.floor(v) == v and
+			string.format("%.0f", v) == raw_val then
+			return raw_val, true, true
 		end
-		return nil, false
+		return nil, false, false
 	end
-	return nil, false
+	return nil, false, false
 end
 
 if not is_valid_pos_int64_str(targetAcc) then
@@ -221,15 +364,26 @@ end
 if not is_valid_pos_int64_str(initialGen) then
 	initialGen = "1"
 end
+if not is_valid_ascii_token(newVer) then
+	return {"ERR", "invalid_new_version_token"}
+end
 if expectedAcc ~= "" and not is_valid_pos_int64_str(expectedAcc) then
 	return {"ERR", "invalid_expected_account_id"}
 end
 if expectedGen ~= "" and not is_valid_pos_int64_str(expectedGen) then
 	return {"ERR", "invalid_expected_gen"}
 end
+if expectedVer ~= "" and not is_valid_ascii_token(expectedVer) then
+	return {"ERR", "invalid_expected_version_token"}
+end
+if expectedAbsent and (expectedAcc ~= "" or expectedGen ~= "" or expectedVer ~= "") then
+	return {"ERR", "conflicting_expected_absent"}
+end
+
+local hasPresentExpectation = (expectedGen ~= "" or expectedVer ~= "")
 
 local function write_cold_start(from_corrupt)
-	if expectedGen ~= "" then
+	if hasPresentExpectation then
 		if from_corrupt then
 			return {"CONFLICT", "corrupt", "0"}
 		end
@@ -241,16 +395,17 @@ local function write_cold_start(from_corrupt)
 		sid = rotatedUUID
 		switched = "1"
 	end
-	if not is_valid_session_id(sid) then
+	if not is_valid_ascii_token(sid) then
 		return {"ERR", "invalid_input_session_id"}
 	end
 	local payload = cjson.encode({
 		account_id = targetAcc,
 		session_id = sid,
 		gen = initialGen,
+		version_token = newVer,
 	})
 	redis.call("SET", key, payload, "EX", ttl)
-	return {"OK", sid, initialGen, switched}
+	return {"OK", sid, initialGen, switched, newVer}
 end
 
 local raw = redis.call("GET", key)
@@ -264,61 +419,118 @@ if not ok or type(stored) ~= "table" then
 	return write_cold_start(true)
 end
 
-local storedAcc, accOK = parse_pos_int64_field(stored["account_id"], nil)
+local rawFields = extract_top_level_json_fields(raw)
+if not rawFields then
+	redis.call("DEL", key)
+	return write_cold_start(true)
+end
+
+local storedAcc, accOK, accMigrated = parse_pos_int64_field(stored["account_id"], rawFields["account_id"], nil)
 local storedSID = stored["session_id"]
-local sidOK = is_valid_session_id(storedSID)
-local missingGen = (stored["gen"] == nil)
-local storedGen, genOK = parse_pos_int64_field(stored["gen"], "1")
+local sidOK = is_valid_ascii_token(storedSID)
+local storedGen, genOK, genMigrated = parse_pos_int64_field(stored["gen"], rawFields["gen"], "1")
 
-local prevAcc, prevAccOK = "", true
-if stored["prev_account_id"] ~= nil then
-	prevAcc, prevAccOK = parse_pos_int64_field(stored["prev_account_id"], nil)
-end
-local prevGen, prevGenOK = "", true
-if stored["prev_gen"] ~= nil then
-	prevGen, prevGenOK = parse_pos_int64_field(stored["prev_gen"], nil)
+local storedVer, verOK, verMigrated = "", true, true
+if stored["version_token"] ~= nil or rawFields["version_token"] ~= nil then
+	storedVer = stored["version_token"]
+	verOK = is_valid_ascii_token(storedVer)
+	verMigrated = false
 end
 
-if not accOK or not sidOK or not genOK or not prevAccOK or not prevGenOK then
+local prevAcc, prevAccOK, prevAccMigrated = "", true, false
+if stored["prev_account_id"] ~= nil or rawFields["prev_account_id"] ~= nil then
+	prevAcc, prevAccOK, prevAccMigrated = parse_pos_int64_field(stored["prev_account_id"], rawFields["prev_account_id"], nil)
+end
+local prevGen, prevGenOK, prevGenMigrated = "", true, false
+if stored["prev_gen"] ~= nil or rawFields["prev_gen"] ~= nil then
+	prevGen, prevGenOK, prevGenMigrated = parse_pos_int64_field(stored["prev_gen"], rawFields["prev_gen"], nil)
+end
+local prevVer, prevVerOK = "", true
+if stored["prev_version_token"] ~= nil or rawFields["prev_version_token"] ~= nil then
+	prevVer = stored["prev_version_token"]
+	prevVerOK = is_valid_ascii_token(prevVer)
+end
+
+if not accOK or not sidOK or not genOK or not verOK or not prevAccOK or not prevGenOK or not prevVerOK then
 	-- 损坏记录严禁 EXPIRE：原子 DEL 后按有界失效处理
 	redis.call("DEL", key)
 	return write_cold_start(true)
 end
 
--- 同号续聊分支（stored.account_id == target 且 !forceRotate）
-if storedAcc == targetAcc and not forceRotate then
-	if expectedGen == "" or (storedGen == expectedGen and (expectedAcc == "" or expectedAcc == storedAcc)) then
-		if missingGen then
-			-- 兼容迁移缺少 gen 的旧数值记录为新精确字符串格式
-			local migrated = {
-				account_id = storedAcc,
-				session_id = storedSID,
-				gen = storedGen,
-			}
-			if prevAcc ~= "" then
-				migrated["prev_account_id"] = prevAcc
-			end
-			if prevGen ~= "" then
-				migrated["prev_gen"] = prevGen
-			end
-			redis.call("SET", key, cjson.encode(migrated), "EX", ttl)
-		else
-			redis.call("EXPIRE", key, ttl)
+local needsMigration = accMigrated or genMigrated or verMigrated or prevAccMigrated or prevGenMigrated
+
+local function refresh_or_migrate()
+	local finalVer = storedVer
+	if finalVer == "" then
+		finalVer = newVer
+	end
+	if needsMigration then
+		local migrated = {
+			account_id = storedAcc,
+			session_id = storedSID,
+			gen = storedGen,
+			version_token = finalVer,
+		}
+		if prevAcc ~= "" then
+			migrated["prev_account_id"] = prevAcc
 		end
-		return {"OK", storedSID, storedGen, "0"}
-	end
-	-- 并发双请求同时执行 expectedAcc/expectedGen -> targetAcc 切换的收敛分支
-	if prevGen ~= "" and prevAcc ~= "" and prevGen == expectedGen and prevAcc == expectedAcc then
+		if prevGen ~= "" then
+			migrated["prev_gen"] = prevGen
+		end
+		if prevVer ~= "" then
+			migrated["prev_version_token"] = prevVer
+		end
+		redis.call("SET", key, cjson.encode(migrated), "EX", ttl)
+	else
 		redis.call("EXPIRE", key, ttl)
-		return {"OK", storedSID, storedGen, "1"}
 	end
-	-- 代次已前进且非同一并发切换（例如 B->B 重试期望 gen2 但已被推进到 gen4）：拒绝续期与复用
+	return finalVer
+end
+
+-- 显式观察到键缺失（expectedAbsent == true），但此刻键已存在（例如并发冷启动已被其他请求抢先写入）：
+--   - 同账号、!forceRotate、尚未轮换（prev 为空）且不降低 initialGen 保护 → 安全收敛复用；
+--   - 其余情况（例如迟到 A 撞上 B/gen1）严禁覆盖，返回 CONFLICT！
+if expectedAbsent then
+	if storedAcc == targetAcc and not forceRotate and prevAcc == "" and prevGen == "" and
+		(initialGen == "1" or storedGen == initialGen) then
+		local finalVer = refresh_or_migrate()
+		local sw = "0"
+		if storedGen ~= "1" then
+			sw = "1"
+		end
+		return {"OK", storedSID, storedGen, sw, finalVer}
+	end
 	return {"CONFLICT", storedAcc, storedGen}
 end
 
--- 换号或显式 forceRotate 分支：校验代次 CAS，拒绝迟到请求覆盖已生效的新绑定
-if expectedGen ~= "" then
-	if storedGen ~= expectedGen or (expectedAcc ~= "" and storedAcc ~= expectedAcc) then
+-- 同号续聊分支（stored.account_id == target 且 !forceRotate）
+if storedAcc == targetAcc and not forceRotate then
+	local genMatch = (expectedGen == "" or storedGen == expectedGen)
+	local accMatch = (expectedAcc == "" or expectedAcc == storedAcc)
+	local verMatch = (expectedVer == "" or storedVer == expectedVer)
+	if not hasPresentExpectation or (genMatch and accMatch and verMatch) then
+		local finalVer = refresh_or_migrate()
+		return {"OK", storedSID, storedGen, "0", finalVer}
+	end
+	-- 并发双请求同时执行跨账号切换 expectedAcc/expectedGen/expectedVer -> targetAcc 的收敛分支（R3-2）：
+	-- 必须严格满足 prev_account_id ~= account_id，彻底杜绝强制 B->B 轮换后过时重试误命中收敛分支！
+	if prevAcc ~= "" and prevGen ~= "" and prevAcc ~= storedAcc and
+		expectedAcc ~= "" and expectedGen ~= "" and
+		prevAcc == expectedAcc and prevGen == expectedGen and
+		(expectedVer == "" or prevVer == expectedVer) then
+		local finalVer = refresh_or_migrate()
+		return {"OK", storedSID, storedGen, "1", finalVer}
+	end
+	-- 代次/版本已前进且非同一跨账号并发切换：拒绝续期与复用
+	return {"CONFLICT", storedAcc, storedGen}
+end
+
+-- 换号或显式 forceRotate 分支：校验代次、账号与跨重建 version_token CAS，拒绝迟到/过期前请求覆盖新绑定
+if hasPresentExpectation then
+	local genMatch = (expectedGen == "" or storedGen == expectedGen)
+	local accMatch = (expectedAcc == "" or expectedAcc == storedAcc)
+	local verMatch = (expectedVer == "" or storedVer == expectedVer)
+	if not (genMatch and accMatch and verMatch) then
 		return {"CONFLICT", storedAcc, storedGen}
 	end
 end
@@ -328,22 +540,30 @@ if not nextGen then
 	return {"ERR", "gen_overflow"}
 end
 local nextSID = rotatedUUID
-if nextSID == storedSID and is_valid_session_id(initialUUID) and initialUUID ~= storedSID then
+if nextSID == storedSID and is_valid_ascii_token(initialUUID) and initialUUID ~= storedSID then
 	nextSID = initialUUID
 end
-if not is_valid_session_id(nextSID) then
+if not is_valid_ascii_token(nextSID) then
 	return {"ERR", "invalid_rotated_session_id"}
 end
+local nextVer = newVer
+if nextVer == storedVer and is_valid_ascii_token(altVer) and altVer ~= storedVer then
+	nextVer = altVer
+end
 
-local payload = cjson.encode({
+local nextRecord = {
 	account_id = targetAcc,
 	session_id = nextSID,
 	gen = nextGen,
+	version_token = nextVer,
 	prev_account_id = storedAcc,
 	prev_gen = storedGen,
-})
-redis.call("SET", key, payload, "EX", ttl)
-return {"OK", nextSID, nextGen, "1"}
+}
+if storedVer ~= "" then
+	nextRecord["prev_version_token"] = storedVer
+end
+redis.call("SET", key, cjson.encode(nextRecord), "EX", ttl)
+return {"OK", nextSID, nextGen, "1", nextVer}
 `)
 
 func (c *identityCache) GetOutboundSessionBinding(ctx context.Context, sessionKey string) (*service.OutboundSessionBinding, error) {
@@ -378,6 +598,12 @@ func (c *identityCache) ResolveAndBindOutboundSession(
 	if opts.ExpectedAccountID < 0 || opts.ExpectedGen < 0 {
 		return nil, fmt.Errorf("invalid outbound session CAS expectation: account=%d gen=%d", opts.ExpectedAccountID, opts.ExpectedGen)
 	}
+	if opts.ExpectedVersionToken != "" && !service.IsValidOutboundVersionToken(opts.ExpectedVersionToken) {
+		return nil, fmt.Errorf("invalid outbound session expected version_token")
+	}
+	if opts.ExpectedAbsent && (opts.ExpectedAccountID > 0 || opts.ExpectedGen > 0 || opts.ExpectedVersionToken != "") {
+		return nil, errors.New("conflicting outbound session CAS expectation: expected_absent with present expectation")
+	}
 	if ttl <= 0 {
 		ttl = outboundSessionDefaultTTL
 	}
@@ -388,6 +614,10 @@ func (c *identityCache) ResolveAndBindOutboundSession(
 	forceFlag := "0"
 	if opts.ForceRotate {
 		forceFlag = "1"
+	}
+	expectedAbsentFlag := "0"
+	if opts.ExpectedAbsent {
+		expectedAbsentFlag = "1"
 	}
 	expectedAccStr := ""
 	if opts.ExpectedAccountID > 0 {
@@ -400,6 +630,11 @@ func (c *identityCache) ResolveAndBindOutboundSession(
 	initialGen := opts.InitialGen
 	if initialGen <= 0 {
 		initialGen = 1
+	}
+	newVersionToken := uuid.NewString()
+	altVersionToken := uuid.NewString()
+	if altVersionToken == newVersionToken {
+		altVersionToken = uuid.NewString()
 	}
 
 	key := outboundSessionKey(sessionKey)
@@ -415,6 +650,10 @@ func (c *identityCache) ResolveAndBindOutboundSession(
 		expectedAccStr,
 		expectedGenStr,
 		strconv.FormatInt(initialGen, 10),
+		newVersionToken,
+		expectedAbsentFlag,
+		opts.ExpectedVersionToken,
+		altVersionToken,
 	).Slice()
 	if err != nil {
 		return nil, err
@@ -438,7 +677,7 @@ func (c *identityCache) ResolveAndBindOutboundSession(
 		reason, _ := res[1].(string)
 		return nil, fmt.Errorf("outbound session lua error: %s", reason)
 	case "OK":
-		if len(res) < 4 {
+		if len(res) < 5 {
 			return nil, fmt.Errorf("unexpected outbound session lua OK result length: %d", len(res))
 		}
 		sid, ok := res[1].(string)
@@ -457,9 +696,14 @@ func (c *identityCache) ResolveAndBindOutboundSession(
 		if !ok {
 			return nil, fmt.Errorf("unexpected outbound session lua switched: %T", res[3])
 		}
+		verToken, ok := res[4].(string)
+		if !ok || !service.IsValidOutboundVersionToken(verToken) {
+			return nil, fmt.Errorf("unexpected outbound session lua version_token: %T", res[4])
+		}
 		return &service.OutboundSessionResolution{
 			SessionID:       sid,
 			Gen:             gen,
+			VersionToken:    verToken,
 			AccountSwitched: switchedStr == "1",
 		}, nil
 	default:

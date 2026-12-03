@@ -337,13 +337,10 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", attemptSession.OutboundSession)
 	}
 
-	// 头部 X-Claude-Code-Prev-Message-Id 归属校验（R2-5）：仅允许经验证归属当前账号的 msg_id 透传。
+	// 头部 X-Claude-Code-Prev-Message-Id 归属校验（R2-5 / R3-5）：从入站 clientHeaders 显式校验，
+	// 仅允许经验证归属当前账号的 msg_id 在透明透传路径上以单个规范化头出站。
 	if tokenType == "oauth" {
-		if prevHdr := strings.TrimSpace(getHeaderRaw(req.Header, "X-Claude-Code-Prev-Message-Id")); prevHdr != "" {
-			if !s.isPreviousMessageIDAllowedForAccount(ctx, c, account, attemptSession, prevHdr) {
-				deleteHeaderAllForms(req.Header, "X-Claude-Code-Prev-Message-Id")
-			}
-		}
+		s.applyValidatedPreviousMessageIDHeader(ctx, c, account, attemptSession, req, clientHeaders, mimicClaudeCode)
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。
