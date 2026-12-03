@@ -7,13 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -855,5 +860,230 @@ func TestR4_4_ColdUnverifiedSingleTurnMessagesRequiresAffirmativeAssociation(t *
 				require.Equal(t, header, followerHeader)
 			}
 		})
+	}
+}
+
+// ============================================================================
+// Round 5 Regression · Blocker 1 (R3-1): ChatCompletions & Responses 401 Refresh
+// Retry Resolves TLS Profile BEFORE Dispatch CAS (Zero Lock Wait After Final CAS)
+// ============================================================================
+
+type r5RotatedTokenAccountRepo struct {
+	AccountRepository
+	rotated *Account
+}
+
+func (r *r5RotatedTokenAccountRepo) GetByID(_ context.Context, id int64) (*Account, error) {
+	if r.rotated != nil && r.rotated.ID == id {
+		return r.rotated, nil
+	}
+	return nil, errors.New("account not found")
+}
+
+type r5TLSProfileCapturingUpstream struct {
+	mu       sync.Mutex
+	profiles []*tlsfingerprint.Profile
+	sids     []string
+	onDoTLS  func(idx int, req *http.Request, profile *tlsfingerprint.Profile) (*http.Response, error)
+}
+
+func (u *r5TLSProfileCapturingUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.DoWithTLS(req, "", 0, 0, nil)
+}
+
+func (u *r5TLSProfileCapturingUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	u.mu.Lock()
+	idx := len(u.sids)
+	u.sids = append(u.sids, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
+	u.profiles = append(u.profiles, profile)
+	u.mu.Unlock()
+	return u.onDoTLS(idx, req, profile)
+}
+
+type r5ResolveCallbackCache struct {
+	*hardeningIdentityCache
+	onResolve func(opts OutboundSessionResolveOptions)
+}
+
+func (c *r5ResolveCallbackCache) ResolveAndBindOutboundSession(
+	ctx context.Context,
+	sessionKey string,
+	accountID int64,
+	initialUUID string,
+	rotatedUUID string,
+	opts OutboundSessionResolveOptions,
+	ttl time.Duration,
+) (*OutboundSessionResolution, error) {
+	if c.onResolve != nil {
+		c.onResolve(opts)
+	}
+	return c.hardeningIdentityCache.ResolveAndBindOutboundSession(ctx, sessionKey, accountID, initialUUID, rotatedUUID, opts, ttl)
+}
+
+func TestR5_1_ChatCompletionsAndResponses401RetryTLSProfileResolvedBeforeDispatchCAS(t *testing.T) {
+	const (
+		apiKey = int64(5950)
+		sseOK  = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r5_401_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" +
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	)
+
+	endpoints := []struct {
+		name string
+		path string
+		body string
+		call func(gw *GatewayService, ctx context.Context, c *gin.Context, acc *Account, raw []byte) error
+	}{
+		{
+			name: "chat_completions",
+			path: "/v1/chat/completions",
+			body: `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hello"}],"stream":false}`,
+			call: func(gw *GatewayService, ctx context.Context, c *gin.Context, acc *Account, raw []byte) error {
+				_, err := gw.ForwardAsChatCompletions(ctx, c, acc, raw, &ParsedRequest{Model: "claude-opus-5-5", Stream: false, Body: NewRequestBodyRef(raw)})
+				return err
+			},
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			body: `{"model":"claude-opus-5-5","input":"hello","stream":false}`,
+			call: func(gw *GatewayService, ctx context.Context, c *gin.Context, acc *Account, raw []byte) error {
+				_, err := gw.ForwardAsResponses(ctx, c, acc, raw, &ParsedRequest{Model: "claude-opus-5-5", Stream: false, Body: NewRequestBodyRef(raw)})
+				return err
+			},
+		},
+	}
+
+	for _, ep := range endpoints {
+		for _, advanced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/advanced_%t", ep.name, advanced), func(t *testing.T) {
+				ctx := context.Background()
+				accA := newOAuthAccountWithVersion(5951, strings.Repeat("5a", 32), "r5-401-a", "2.1.332", nil)
+				accB := newOAuthAccountWithVersion(5952, strings.Repeat("5b", 32), "r5-401-b", "2.1.332", nil)
+				accB.Extra["enable_tls_fingerprint"] = true
+				accB.Extra["tls_fingerprint_profile_id"] = int64(1)
+				accB.Credentials["access_token"] = "expired-oauth-token"
+
+				rotatedB := *accB
+				rotatedB.Credentials = map[string]any{"access_token": "fresh-rotated-oauth-token"}
+				rotatedB.Status = StatusActive
+				rotatedB.Schedulable = true
+
+				tlsSvc := &TLSFingerprintProfileService{
+					localCache: map[int64]*model.TLSFingerprintProfile{
+						1: {ID: 1, Name: "r5-test-profile", EnableGREASE: true},
+					},
+				}
+
+				baseCache := newHardeningIdentityCache()
+				actor := NewIdentityService(baseCache)
+				sid := fmt.Sprintf("r5-401-%s-%t", ep.name, advanced)
+				raw := []byte(ep.body)
+				c, _ := newGinContextWithAPIKey(t, ep.path, http.Header{
+					"User-Agent": {"thirdparty-client/1.0"},
+					"session_id": {sid},
+				}, apiKey)
+				key := ExtractRawOAuthSessionIdentity(c, raw, nil).ClientSessionKey
+
+				seed, err := actor.ResolveOutboundSessionID(ctx, accA, key, false)
+				require.NoError(t, err)
+				start, err := actor.ResolveOutboundSessionIDWithOptions(ctx, accB, key, OutboundSessionResolveOptions{
+					ExpectedAccountID:    accA.ID,
+					ExpectedGen:          seed.Gen,
+					ExpectedVersionToken: seed.VersionToken,
+				})
+				require.NoError(t, err)
+				require.EqualValues(t, 2, start.Gen)
+
+				var (
+					retryStage     atomic.Bool
+					lockHeldForCAS atomic.Bool
+					retryCASSeen   atomic.Bool
+				)
+				cache := &r5ResolveCallbackCache{
+					hardeningIdentityCache: baseCache,
+					onResolve: func(opts OutboundSessionResolveOptions) {
+						if !retryStage.Load() {
+							return
+						}
+						retryCASSeen.Store(true)
+						if advanced {
+							a3, err := actor.ResolveOutboundSessionIDWithOptions(ctx, accA, key, OutboundSessionResolveOptions{
+								ExpectedAccountID:    accB.ID,
+								ExpectedGen:          start.Gen,
+								ExpectedVersionToken: start.VersionToken,
+							})
+							require.NoError(t, err)
+							b4, err := actor.ResolveOutboundSessionIDWithOptions(ctx, accB, key, OutboundSessionResolveOptions{
+								ExpectedAccountID:    accA.ID,
+								ExpectedGen:          a3.Gen,
+								ExpectedVersionToken: a3.VersionToken,
+							})
+							require.NoError(t, err)
+							require.EqualValues(t, 4, b4.Gen)
+						} else if lockHeldForCAS.CompareAndSwap(false, true) {
+							// Acquire write lock on tlsSvc.localMu right before retry DoWithTLS.
+							// If the retry path called ResolveTLSProfile after dispatch CAS,
+							// it would deadlock on localMu.RLock() instead of reaching DoWithTLS!
+							tlsSvc.localMu.Lock()
+						}
+					},
+				}
+
+				upstream := &r5TLSProfileCapturingUpstream{}
+				upstream.onDoTLS = func(idx int, _ *http.Request, profile *tlsfingerprint.Profile) (*http.Response, error) {
+					require.NotNil(t, profile, "pre-resolved custom TLS profile must be passed to DoWithTLS")
+					require.Equal(t, "r5-test-profile", profile.Name)
+					if idx == 0 {
+						retryStage.Store(true)
+						return jsonResponse(http.StatusUnauthorized, `{"type":"error","error":{"type":"authentication_error","message":"expired token"}}`), nil
+					}
+					if lockHeldForCAS.CompareAndSwap(true, false) {
+						tlsSvc.localMu.Unlock()
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader(sseOK)),
+					}, nil
+				}
+
+				gw := newTestGatewayServiceForHardening(t, cache, upstream, true, false)
+				gw.accountRepo = &r5RotatedTokenAccountRepo{rotated: &rotatedB}
+				gw.tlsFPProfileService = tlsSvc
+
+				gw.ObserveClaudeOAuthSessionBinding(ctx, c, raw, nil)
+				done := make(chan error, 1)
+				go func() {
+					done <- ep.call(gw, ctx, c, accB, raw)
+				}()
+
+				select {
+				case err = <-done:
+				case <-time.After(3 * time.Second):
+					if lockHeldForCAS.CompareAndSwap(true, false) {
+						tlsSvc.localMu.Unlock()
+					}
+					t.Fatal("401 retry deadlocked waiting on tlsSvc.localMu after dispatch CAS")
+				}
+				if lockHeldForCAS.CompareAndSwap(true, false) {
+					tlsSvc.localMu.Unlock()
+				}
+
+				require.True(t, retryCASSeen.Load(), "401 retry must execute dispatch-boundary CAS")
+				if advanced {
+					require.ErrorIs(t, err, ErrOutboundSessionConflict)
+					require.Len(t, upstream.sids, 1, "advanced generation must abort 401 retry before second DoWithTLS")
+				} else {
+					require.NoError(t, err)
+					require.Len(t, upstream.sids, 2, "unchanged 401 retry must succeed with pre-resolved TLS profile")
+					require.Equal(t, start.SessionID, upstream.sids[0])
+					require.Equal(t, start.SessionID, upstream.sids[1])
+				}
+			})
+		}
 	}
 }

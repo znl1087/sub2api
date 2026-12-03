@@ -182,6 +182,21 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return err
 	}
 
+	// 获取代理URL（自定义 base URL 模式下，proxy 通过 buildCustomRelayURL 作为查询参数传递）
+	// 与 TLS 指纹 profile 一并在会话 CAS 与构建请求之前解析，确保最终 CAS 与 DoWithTLS 之间零锁等待（R3-1）。
+	proxyURL := ""
+	if account.ProxyID != nil && account.Proxy != nil {
+		if !account.IsCustomBaseURLEnabled() || account.GetCustomBaseURL() == "" {
+			proxyURL = account.Proxy.URL()
+		}
+	}
+
+	passthroughClientVer := ""
+	if account.IsOAuth() && !shouldMimicClaudeCode && c != nil && c.Request != nil {
+		passthroughClientVer = resolveClaudeOAuthPassthroughClientVersion(c.Request.Header, body)
+	}
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfileForVersion(account, passthroughClientVer)
+
 	// 构建上游请求
 	upstreamReq, wireBody, err := s.buildCountTokensRequest(ctx, c, account, body, token, tokenType, reqModel, shouldMimicClaudeCode)
 	if err != nil {
@@ -199,19 +214,19 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	// 先记录首发 wire body；如果后面进入 400 retry，retry 会基于未签名的逻辑 body 重新构建。
 	acceptedWireBody := wireBody
 
-	// 获取代理URL（自定义 base URL 模式下，proxy 通过 buildCustomRelayURL 作为查询参数传递）
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		if !account.IsCustomBaseURLEnabled() || account.GetCustomBaseURL() == "" {
-			proxyURL = account.Proxy.URL()
+	// 紧邻上游发包前执行最终代次 CAS 重验（R3-1）：此时 TLS profile、归属查询与调试输出均已完成。
+	if revalErr := s.revalidateClaudeOAuthAttemptSessionBeforeDispatch(upstreamReq.Context(), c, account); revalErr != nil {
+		if IsOutboundSessionRetryableError(revalErr) {
+			msg := "Session binding store unavailable, please retry"
+			if errors.Is(revalErr, ErrOutboundSessionConflict) {
+				msg = "Session binding state changed concurrently, please retry"
+			}
+			s.countTokensError(c, http.StatusServiceUnavailable, "service_unavailable", msg)
+			return revalErr
 		}
+		s.countTokensError(c, http.StatusInternalServerError, "api_error", "Failed to build request")
+		return revalErr
 	}
-
-	passthroughClientVer := ""
-	if account.IsOAuth() && !shouldMimicClaudeCode && c != nil && c.Request != nil {
-		passthroughClientVer = resolveClaudeOAuthPassthroughClientVersion(c.Request.Header, body)
-	}
-	tlsProfile := s.tlsFPProfileService.ResolveTLSProfileForVersion(account, passthroughClientVer)
 
 	// 发送请求
 	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
@@ -250,6 +265,18 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			return buildErr
 		}
 		if buildErr == nil {
+			if revalErr := s.revalidateClaudeOAuthAttemptSessionBeforeDispatch(retryReq.Context(), c, account); revalErr != nil {
+				if IsOutboundSessionRetryableError(revalErr) {
+					msg := "Session binding store unavailable, please retry"
+					if errors.Is(revalErr, ErrOutboundSessionConflict) {
+						msg = "Session binding state changed concurrently, please retry"
+					}
+					s.countTokensError(c, http.StatusServiceUnavailable, "service_unavailable", msg)
+					return revalErr
+				}
+				s.countTokensError(c, http.StatusInternalServerError, "api_error", "Failed to build request")
+				return revalErr
+			}
 			retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 			if retryErr == nil {
 				if retryResp.StatusCode < 400 {
@@ -582,6 +609,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	if s.settingService != nil {
 		ctEnableFP, ctEnableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
+	ctPolicyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
 	var (
 		ctFingerprint    *Fingerprint
 		ctAttemptSession *claudeOAuthAttemptSessionState
@@ -653,7 +681,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 
 	// === 计算最终 anthropic-beta header（先于 body sanitize 与 CCH 签名）===
 	// 顺序约束同 buildUpstreamRequest。
-	ctEffectiveDropSet := mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account, modelID))
+	ctEffectiveDropSet := mergeDropSets(ctPolicyFilterSet)
 	finalBetaHeader, finalBetaShouldSet := s.computeFinalCountTokensAnthropicBeta(
 		tokenType, mimicClaudeCode, modelID, clientHeaders, body, ctEffectiveDropSet, ctEffectiveProfile.BetasForModel(modelID),
 	)
@@ -766,19 +794,12 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
 
-	// 最终发包前代次 CAS 校验（R3-1）：在全部阻塞式请求构造（含 GetOutboundMessageAccount 归属查询）
-	// 完成后、紧邻上游 HTTP 发包前校验共享代次与 version_token，杜绝发送过时 SID。
-	if account.IsOAuth() && s.identityService != nil {
-		if err := s.revalidateClaudeOAuthAttemptSessionForDispatch(ctx, c, account, ctAttemptSession); err != nil {
-			return nil, nil, err
-		}
-	}
-
 	if c != nil && tokenType == "oauth" {
 		c.Set(claudeMimicDebugInfoKey, newClaudeMimicDebugLine(req, body, account, tokenType, mimicClaudeCode))
 	}
 	if s.debugClaudeMimicEnabled() {
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)
+		markClaudeOAuthBlockedAfterSessionResolve(c)
 	}
 
 	return req, body, nil

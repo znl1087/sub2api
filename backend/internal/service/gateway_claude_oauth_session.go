@@ -38,6 +38,7 @@ type claudeOAuthRawSessionIdentity struct {
 	HasExplicitKey             bool
 	HasStandardMetadataUserID  bool
 	HasClaudeCodeSessionHeader bool
+	HasInboundRawSessionID     bool
 	PreviousResponseID         string
 	ResolvedFromPrevResp       bool
 	AnchorLookupErr            error
@@ -125,6 +126,13 @@ func isClaudeOAuthBlockedAfterSessionResolve(c *gin.Context) bool {
 	}
 	blocked, ok := v.(bool)
 	return ok && blocked
+}
+
+func markClaudeOAuthBlockedAfterSessionResolve(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(claudeOAuthBlockedAfterSessionResolveKey, true)
 }
 
 func claudeOAuthAttemptSessionFrom(c *gin.Context) *claudeOAuthAttemptSessionState {
@@ -316,13 +324,15 @@ func isCountTokensRequestContext(c *gin.Context) bool {
 // 是否允许建立新的 gen=1 已验证直通绑定（R2-5 / R3-4）：
 //   - CountTokens 永远不得在缓存未命中时建立 gen=1 原始直通绑定（避免短 CountTokens 替后续多轮 Messages 恢复旧元数据）；
 //   - 含多轮历史、previous_response_id 或入站 previous_message_id 时一律禁止冷直通；
-//   - 当入站请求携带原始 Claude 会话标识（标准 metadata.user_id 或 X-Claude-Code-Session-Id 头）时，
-//     必须与目标 OAuth 账号存在明确的正向归属关联（两个空 account_uuid 不构成归属关联）：
-//     1) 若目标账号或入站任一方带有非空 account_uuid，则必须双方均非空且精确相等；
-//     2) 若双方 account_uuid 均为空，则必须入站标准 metadata.user_id 携带的非空 device_id 与目标账号
+//   - 当入站请求通过任何会话路由携带原始会话标识（标准 metadata.user_id、携带 session_id 的半结构化
+//     metadata.user_id、X-Claude-Code-Session-Id 头、或任何归入 sess: 命名空间的通用会话头如 session_id /
+//     x-session-id / conversation_id）时，必须同时具备完整标准 metadata.user_id 与目标 OAuth 账号的正向归属关联
+//     （两个空 account_uuid 不构成归属关联）：
+//     1) 缺少完整标准 metadata.user_id（如纯头部或缺失有效 device_id 的半结构化 metadata）一律拒绝冷直通并强制从 gen=2 轮换；
+//     2) 若目标账号或入站任一方带有非空 account_uuid，则必须双方均非空且精确相等；
+//     3) 若双方 account_uuid 均为空，则必须入站标准 metadata.user_id 携带的非空 device_id 与目标账号
 //     持久化/已配置 device_id（account.GetPersistedClaudeDeviceID / 指纹 ClientID）忽略大小写精确相等；
-//     3) 仅携带 X-Claude-Code-Session-Id 头而无标准 metadata.user_id 的冷请求不具备任何正向归属证据，
-//     一律拒绝冷直通并强制从 gen=2 轮换，防止后续多轮请求借此恢复旧原始元数据/旧 SID。
+//   - 真正不透明的普通字符串 user_id（无会话头且非携带 session_id 的结构化 Claude metadata）保持在 uid_raw: 独立区分。
 func isEligibleForColdStartPassthrough(rawIdent *claudeOAuthRawSessionIdentity, account *Account, fp *Fingerprint, isCountTokens bool) bool {
 	if isCountTokens || rawIdent == nil {
 		return false
@@ -330,8 +340,11 @@ func isEligibleForColdStartPassthrough(rawIdent *claudeOAuthRawSessionIdentity, 
 	if rawIdent.HasMultiTurnOrHistory || rawIdent.HasInboundPrevMsgID {
 		return false
 	}
-	if !rawIdent.HasStandardMetadataUserID && !rawIdent.HasClaudeCodeSessionHeader {
+	if !rawIdent.HasInboundRawSessionID && !rawIdent.HasStandardMetadataUserID && !rawIdent.HasClaudeCodeSessionHeader {
 		return true
+	}
+	if !rawIdent.HasStandardMetadataUserID {
+		return false
 	}
 
 	accountUUID := ""
@@ -347,10 +360,7 @@ func isEligibleForColdStartPassthrough(rawIdent *claudeOAuthRawSessionIdentity, 
 
 	// 2. 双方 account_uuid 均为空：仅在入站标准 metadata.user_id 的非空 device_id
 	//    与目标账号持久化 device_id 精确匹配（忽略大小写）时才构成正向归属关联；
-	//    纯 header-only（无标准 metadata.user_id）或目标账号无持久化 device_id 一律拒绝冷直通。
-	if !rawIdent.HasStandardMetadataUserID {
-		return false
-	}
+	//    目标账号无持久化 device_id 一律拒绝冷直通。
 	inboundDeviceID := strings.TrimSpace(rawIdent.InboundDeviceID)
 	if inboundDeviceID == "" {
 		return false
@@ -430,19 +440,33 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 	ccHeaderSID := ClaudeCodeSessionIDFromHeader(c)
 	if ccHeaderSID != "" {
 		ident.HasClaudeCodeSessionHeader = true
+		ident.HasInboundRawSessionID = true
+	}
+	genericHeaderSID := ExtractClientSessionID(c)
+	if genericHeaderSID != "" {
+		ident.HasInboundRawSessionID = true
 	}
 
-	// ① 标准 metadata.user_id 解析出的合法 SessionID
+	// ① 标准 metadata.user_id 解析出的合法 SessionID；
+	//    同时检测缺失/无效 device_id 但携带 Claude session_id 的半结构化 metadata.user_id（R3-4），
+	//    确保其不被当成普通不透明 uid_raw: 绕过冷启动正向归属校验与元数据重写。
+	var structuredUID *ParsedUserID
 	if rawUserID != "" {
 		if parsedUID := ParseMetadataUserID(rawUserID); parsedUID != nil {
 			ident.HasStandardMetadataUserID = true
 			ident.InboundAccountUUID = strings.TrimSpace(parsedUID.AccountUUID)
 			ident.InboundDeviceID = strings.TrimSpace(parsedUID.DeviceID)
-			if strings.TrimSpace(parsedUID.SessionID) != "" {
-				ident.ClientSessionKey = scope + "sess:" + strings.TrimSpace(parsedUID.SessionID)
+			if sid := sanitizeSessionID(parsedUID.SessionID); sid != "" {
+				ident.HasInboundRawSessionID = true
+				ident.ClientSessionKey = scope + "sess:" + sid
 				ident.HasExplicitKey = true
 				return ident
 			}
+		} else if partialUID := ParseStructuredMetadataSession(rawUserID); partialUID != nil {
+			structuredUID = partialUID
+			ident.HasInboundRawSessionID = true
+			ident.InboundAccountUUID = strings.TrimSpace(partialUID.AccountUUID)
+			ident.InboundDeviceID = strings.TrimSpace(partialUID.DeviceID)
 		}
 	}
 
@@ -453,10 +477,16 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 		return ident
 	}
 
-	// ③ OpenAI / Responses 显式对话锚点：显式会话头 > 显式 conversation(.id) > previous_response_id 链
+	// ③ OpenAI / Responses 显式对话锚点：显式通用会话头（归入 "sess:" 并标记 HasInboundRawSessionID）
+	//    > 携带 session_id 的半结构化 metadata.user_id > 显式 conversation(.id) > previous_response_id 链
 	// 严格禁止用共享 prompt_cache_key 覆盖显式 conversation 或合并不同独立对话（R2-6）。
-	if headerSID := ExtractClientSessionID(c); headerSID != "" {
-		ident.ClientSessionKey = scope + "sess:" + headerSID
+	if genericHeaderSID != "" {
+		ident.ClientSessionKey = scope + "sess:" + genericHeaderSID
+		ident.HasExplicitKey = true
+		return ident
+	}
+	if structuredUID != nil && structuredUID.SessionID != "" {
+		ident.ClientSessionKey = scope + "sess:" + structuredUID.SessionID
 		ident.HasExplicitKey = true
 		return ident
 	}
@@ -843,18 +873,23 @@ func (s *GatewayService) resolveClaudeOAuthAttemptSessionWithFingerprint(
 		tracker.LastResolvedAccountID == account.ID && tracker.LastResolvedGen > 0
 
 	// 同账号内部重试且已记录本尝试的 (AccountID, SessionID, Gen, VersionToken) 时：
-	// 先使用已记录的会话状态完成全部阻塞式请求构造（含 GetOutboundMessageAccount 归属查询等），
-	// 严禁在此处提前消耗 CAS；由 buildUpstreamRequest / buildCountTokensRequest 末尾、紧邻上游
-	// httpUpstream.Do 前的 revalidateClaudeOAuthAttemptSessionForDispatch 统一执行最终共享代次 CAS（R3-1）。
+	// 先使用已记录的会话状态完成全部阻塞式请求构造（含 GetOutboundMessageAccount 归属查询、
+	// SUB2API_DEBUG_GATEWAY_BODY 同步快照写出等），严禁在此处提前消耗 CAS；
+	// 由紧邻上游 httpUpstream.Do / DoWithTLS 发包前的 revalidateClaudeOAuthAttemptSessionBeforeDispatch
+	// 统一在发包边界执行最终共享代次 CAS（R3-1）。
 	if isInAttemptSameAccountRetry && tracker.LastResolvedSessionID != "" {
-		return &claudeOAuthAttemptSessionState{
+		state := &claudeOAuthAttemptSessionState{
 			AccountID:        account.ID,
 			ClientSessionKey: clientSessionKey,
 			OutboundSession:  tracker.LastResolvedSessionID,
 			Gen:              tracker.LastResolvedGen,
 			VersionToken:     tracker.LastResolvedVersionToken,
 			AccountSwitched:  tracker.LastResolvedSwitched || tracker.EverSwitchedInRequest,
-		}, nil
+		}
+		if c != nil {
+			c.Set(claudeOAuthAttemptSessionStateKey, state)
+		}
+		return state, nil
 	}
 
 	isSameAccountRetry := isInAttemptSameAccountRetry ||
@@ -998,9 +1033,54 @@ func (s *GatewayService) resolveClaudeOAuthAttemptSessionWithFingerprint(
 	return state, nil
 }
 
+// revalidateClaudeOAuthAttemptSessionBeforeDispatch 紧邻上游 httpUpstream.Do / DoWithTLS
+// 发包边界调用（在全部阻塞式请求构造、GetOutboundMessageAccount、SUB2API_DEBUG_GATEWAY_BODY
+// 同步快照写入与 TLS 指纹 profile 解析均已完成之后）：
+//   - 所有同账号内部重试（400 签名/budget 重试、401 token 刷新重试、5xx 重试）无条件执行最终共享代次 CAS；
+//   - 首次尝试仅在初始 CAS 之后确实经历过阻塞操作（如 GetOutboundMessageAccount 或调试快照写出）时重验，
+//     正常生产热路径零额外开销；
+//   - 校验与 httpUpstream.DoWithTLS 之间零阻塞调用，彻底消除发包窗口内发送过时 SID 的竞态（R3-1）。
+func (s *GatewayService) revalidateClaudeOAuthAttemptSessionBeforeDispatch(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+) error {
+	inRetry := isClaudeOAuthInAttemptRetry(c)
+	blockedAfterResolve := isClaudeOAuthBlockedAfterSessionResolve(c)
+	if !inRetry && !blockedAfterResolve {
+		return nil
+	}
+	if account == nil || !account.IsOAuth() || s == nil || s.identityService == nil {
+		if c != nil {
+			c.Set(claudeOAuthInAttemptRetryKey, false)
+			c.Set(claudeOAuthBlockedAfterSessionResolveKey, false)
+		}
+		return nil
+	}
+	attemptSession := claudeOAuthAttemptSessionFrom(c)
+	if attemptSession == nil {
+		if tracker := claudeOAuthRequestSessionTrackerFrom(c); tracker != nil &&
+			tracker.LastResolvedAccountID == account.ID && tracker.LastResolvedGen > 0 && tracker.LastResolvedSessionID != "" {
+			clientKey := ""
+			if ident := claudeOAuthRawSessionIdentityFrom(c); ident != nil {
+				clientKey = ident.ClientSessionKey
+			}
+			attemptSession = &claudeOAuthAttemptSessionState{
+				AccountID:        account.ID,
+				ClientSessionKey: clientKey,
+				OutboundSession:  tracker.LastResolvedSessionID,
+				Gen:              tracker.LastResolvedGen,
+				VersionToken:     tracker.LastResolvedVersionToken,
+				AccountSwitched:  tracker.LastResolvedSwitched || tracker.EverSwitchedInRequest,
+			}
+		}
+	}
+	return s.revalidateClaudeOAuthAttemptSessionForDispatch(ctx, c, account, attemptSession)
+}
+
 // revalidateClaudeOAuthAttemptSessionForDispatch 在全部阻塞式请求构造（包括 GetOutboundMessageAccount
-// 等共享缓存查表）完成后、紧邻上游 HTTP 发包前，对同账号内部重试或在获取绑定后发生过阻塞查表的尝试
-// 执行最终共享代次 CAS 校验（R3-1），彻底消除「CAS 通过后阻塞查表期间被外部推进而发出过时 SID」的时间窗。
+// 等共享缓存查表与调试快照写入）完成后、紧邻上游 HTTP 发包前，对同账号内部重试或在获取绑定后发生过阻塞操作的尝试
+// 执行最终共享代次 CAS 校验（R3-1），彻底消除「CAS 通过后阻塞期间被外部推进而发出过时 SID」的时间窗。
 func (s *GatewayService) revalidateClaudeOAuthAttemptSessionForDispatch(
 	ctx context.Context,
 	c *gin.Context,

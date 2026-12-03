@@ -23,6 +23,15 @@ type ParsedUserID struct {
 //	user_{64hex}_account_{optional_uuid}_session_{uuid}
 var legacyUserIDRegex = regexp.MustCompile(`^user_([a-fA-F0-9]{64})_account_([a-fA-F0-9-]*)_session_([a-fA-F0-9-]{36})$`)
 
+// partialLegacyUserIDWithAccountRegex matches partial legacy metadata.user_id values that carry
+// an explicit Claude session_id even when the user_<64hex> device_id prefix is missing or invalid.
+var partialLegacyUserIDWithAccountRegex = regexp.MustCompile(`^(?:user_(.*?)_)?_?account_([a-fA-F0-9-]*)_session_([^\s]+)$`)
+
+// partialLegacyUserIDSessionSuffixRegex matches partial legacy metadata.user_id values carrying
+// a Claude UUID session suffix (e.g. "user_bad_session_<uuid>", "_session_<uuid>", "session_<uuid>")
+// while keeping genuine opaque user IDs (e.g. "custom-opaque-user-42", "alice_session_1") distinct.
+var partialLegacyUserIDSessionSuffixRegex = regexp.MustCompile(`^(?:user_.*)?_?session_([a-fA-F0-9-]{36})$`)
+
 // jsonUserID is the JSON structure for the new metadata.user_id format.
 type jsonUserID struct {
 	DeviceID    string `json:"device_id"`
@@ -44,7 +53,7 @@ func ParseMetadataUserID(raw string) *ParsedUserID {
 		if err := json.Unmarshal([]byte(raw), &j); err != nil {
 			return nil
 		}
-		if j.DeviceID == "" || j.SessionID == "" {
+		if strings.TrimSpace(j.DeviceID) == "" || strings.TrimSpace(j.SessionID) == "" {
 			return nil
 		}
 		return &ParsedUserID{
@@ -66,6 +75,56 @@ func ParseMetadataUserID(raw string) *ParsedUserID {
 		SessionID:   matches[3],
 		IsNewFormat: false,
 	}
+}
+
+// ParseStructuredMetadataSession detects structured Claude metadata.user_id payloads carrying a
+// non-empty session_id even when device_id is missing or invalid (R3-4), while returning nil for
+// genuine opaque user IDs (plain strings or JSON objects without a non-empty string session_id).
+func ParseStructuredMetadataSession(raw string) *ParsedUserID {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if parsed := ParseMetadataUserID(raw); parsed != nil {
+		return parsed
+	}
+	if raw[0] == '{' {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(raw), &obj); err == nil && obj != nil {
+			if sidVal, ok := obj["session_id"].(string); ok {
+				if sid := sanitizeSessionID(sidVal); sid != "" {
+					dev, _ := obj["device_id"].(string)
+					acc, _ := obj["account_uuid"].(string)
+					return &ParsedUserID{
+						DeviceID:    strings.TrimSpace(dev),
+						AccountUUID: strings.TrimSpace(acc),
+						SessionID:   sid,
+						IsNewFormat: true,
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if m := partialLegacyUserIDWithAccountRegex.FindStringSubmatch(raw); m != nil {
+		if sid := sanitizeSessionID(m[3]); sid != "" {
+			return &ParsedUserID{
+				DeviceID:    strings.TrimSpace(m[1]),
+				AccountUUID: strings.TrimSpace(m[2]),
+				SessionID:   sid,
+				IsNewFormat: false,
+			}
+		}
+	}
+	if m := partialLegacyUserIDSessionSuffixRegex.FindStringSubmatch(raw); m != nil {
+		if sid := sanitizeSessionID(m[1]); sid != "" {
+			return &ParsedUserID{
+				SessionID:   sid,
+				IsNewFormat: false,
+			}
+		}
+	}
+	return nil
 }
 
 // FormatMetadataUserID builds a metadata.user_id string in the format

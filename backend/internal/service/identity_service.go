@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -249,8 +249,10 @@ type OutboundSessionBinding struct {
 }
 
 const (
-	maxOutboundASCIITokenLength = 128
-	maxLegacySafeJSONInt64      = int64(9007199254740991) // 2^53 - 1，与 Lua IEEE-754 double 安全正整数范围严格等价
+	maxOutboundASCIITokenLength          = 128
+	maxOutboundSessionJSONContainerDepth = 64
+	maxOutboundInt64Str                  = "9223372036854775807"
+	maxLegacySafeJSONInt64Str            = "9007199254740991" // 2^53 - 1，与 Lua 精确整数范围严格等价
 )
 
 func isValidOutboundASCIIToken(s string) bool {
@@ -276,36 +278,525 @@ func IsValidOutboundVersionToken(s string) bool {
 	return isValidOutboundASCIIToken(s)
 }
 
-func parseStrictPositiveInt64JSON(raw json.RawMessage) (int64, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return 0, errors.New("empty integer")
+func isValidPositiveInt64DecimalStr(s string, maxStr string) bool {
+	n := len(s)
+	if n == 0 || n > len(maxStr) || s[0] < '1' || s[0] > '9' {
+		return false
 	}
-	isQuoted := trimmed[0] == '"'
-	var digits string
-	if isQuoted {
-		if err := json.Unmarshal(trimmed, &digits); err != nil {
-			return 0, err
+	for i := 1; i < n; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	if n == len(maxStr) && s > maxStr {
+		return false
+	}
+	return true
+}
+
+type outboundJSONFieldKind uint8
+
+const (
+	outboundJSONFieldOther outboundJSONFieldKind = iota
+	outboundJSONFieldString
+	outboundJSONFieldNumber
+)
+
+type outboundJSONField struct {
+	kind outboundJSONFieldKind
+	str  string
+	raw  string
+}
+
+func isOutboundSessionCanonicalKey(k string) bool {
+	switch k {
+	case "account_id", "session_id", "gen", "version_token", "prev_account_id", "prev_gen", "prev_version_token":
+		return true
+	default:
+		return false
+	}
+}
+
+func skipStrictJSONWS(data []byte, i int) int {
+	n := len(data)
+	for i < n {
+		switch data[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func parseStrictJSONHex4(data []byte, i int) (uint32, bool) {
+	if i+4 > len(data) {
+		return 0, false
+	}
+	var val uint32
+	for k := 0; k < 4; k++ {
+		b := data[i+k]
+		var d uint32
+		switch {
+		case b >= '0' && b <= '9':
+			d = uint32(b - '0')
+		case b >= 'A' && b <= 'F':
+			d = uint32(b - 'A' + 10)
+		case b >= 'a' && b <= 'f':
+			d = uint32(b - 'a' + 10)
+		default:
+			return 0, false
+		}
+		val = (val << 4) | d
+	}
+	return val, true
+}
+
+// parseStrictJSONString enforces the shared Go/Redis-Lua strict RFC 8259 string policy (R3-3):
+//   - rejects unescaped control characters (< 0x20) and unknown escapes;
+//   - rejects unpaired UTF-16 surrogate escapes (\uD800..\uDBFF without immediately following \uDC00..\uDFFF,
+//     or lone \uDC00..\uDFFF) at every nesting level (keys and values);
+//   - accepts valid surrogate pairs and decodes them to UTF-8;
+//   - rejects invalid raw UTF-8 byte sequences (including overlong encodings, > U+10FFFF, and raw UTF-8 surrogates).
+func parseStrictJSONString(data []byte, i int, needDecode bool) (int, string, bool) {
+	n := len(data)
+	if i >= n || data[i] != '"' {
+		return 0, "", false
+	}
+	i++
+	segStart := i
+	var buf []byte
+	for i < n {
+		b := data[i]
+		if b == '"' {
+			if !needDecode {
+				return i + 1, "", true
+			}
+			if len(buf) == 0 {
+				return i + 1, string(data[segStart:i]), true
+			}
+			buf = append(buf, data[segStart:i]...)
+			return i + 1, string(buf), true
+		}
+		if b < 0x20 {
+			return 0, "", false
+		}
+		if b == '\\' {
+			if needDecode && i > segStart {
+				buf = append(buf, data[segStart:i]...)
+			}
+			if i+1 >= n {
+				return 0, "", false
+			}
+			switch data[i+1] {
+			case '"':
+				if needDecode {
+					buf = append(buf, '"')
+				}
+				i += 2
+			case '\\':
+				if needDecode {
+					buf = append(buf, '\\')
+				}
+				i += 2
+			case '/':
+				if needDecode {
+					buf = append(buf, '/')
+				}
+				i += 2
+			case 'b':
+				if needDecode {
+					buf = append(buf, '\b')
+				}
+				i += 2
+			case 'f':
+				if needDecode {
+					buf = append(buf, '\f')
+				}
+				i += 2
+			case 'n':
+				if needDecode {
+					buf = append(buf, '\n')
+				}
+				i += 2
+			case 'r':
+				if needDecode {
+					buf = append(buf, '\r')
+				}
+				i += 2
+			case 't':
+				if needDecode {
+					buf = append(buf, '\t')
+				}
+				i += 2
+			case 'u':
+				u1, ok := parseStrictJSONHex4(data, i+2)
+				if !ok {
+					return 0, "", false
+				}
+				if u1 >= 0xDC00 && u1 <= 0xDFFF {
+					return 0, "", false
+				}
+				cp := rune(u1)
+				i += 6
+				if u1 >= 0xD800 && u1 <= 0xDBFF {
+					if i+6 > n || data[i] != '\\' || data[i+1] != 'u' {
+						return 0, "", false
+					}
+					u2, ok := parseStrictJSONHex4(data, i+2)
+					if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
+						return 0, "", false
+					}
+					cp = rune(0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00))
+					i += 6
+				}
+				if needDecode {
+					buf = utf8.AppendRune(buf, cp)
+				}
+			default:
+				return 0, "", false
+			}
+			if needDecode {
+				segStart = i
+			}
+			continue
+		}
+		if b < 0x80 {
+			i++
+			continue
+		}
+		// Strict RFC 3629 UTF-8 validation for raw non-ASCII bytes
+		switch {
+		case b >= 0xC2 && b <= 0xDF:
+			if i+1 >= n {
+				return 0, "", false
+			}
+			b2 := data[i+1]
+			if b2 < 0x80 || b2 > 0xBF {
+				return 0, "", false
+			}
+			i += 2
+		case b >= 0xE0 && b <= 0xEF:
+			if i+2 >= n {
+				return 0, "", false
+			}
+			b2, b3 := data[i+1], data[i+2]
+			if b3 < 0x80 || b3 > 0xBF {
+				return 0, "", false
+			}
+			if b == 0xE0 {
+				if b2 < 0xA0 || b2 > 0xBF {
+					return 0, "", false
+				}
+			} else if b == 0xED {
+				if b2 < 0x80 || b2 > 0x9F {
+					return 0, "", false
+				}
+			} else if b2 < 0x80 || b2 > 0xBF {
+				return 0, "", false
+			}
+			i += 3
+		case b >= 0xF0 && b <= 0xF4:
+			if i+3 >= n {
+				return 0, "", false
+			}
+			b2, b3, b4 := data[i+1], data[i+2], data[i+3]
+			if b3 < 0x80 || b3 > 0xBF || b4 < 0x80 || b4 > 0xBF {
+				return 0, "", false
+			}
+			if b == 0xF0 {
+				if b2 < 0x90 || b2 > 0xBF {
+					return 0, "", false
+				}
+			} else if b == 0xF4 {
+				if b2 < 0x80 || b2 > 0x8F {
+					return 0, "", false
+				}
+			} else if b2 < 0x80 || b2 > 0xBF {
+				return 0, "", false
+			}
+			i += 4
+		default:
+			return 0, "", false
+		}
+	}
+	return 0, "", false
+}
+
+func validateStrictJSONNumber(data []byte, i int) (int, bool) {
+	n := len(data)
+	if i >= n {
+		return 0, false
+	}
+	if data[i] == '-' {
+		i++
+		if i >= n {
+			return 0, false
+		}
+	}
+	if data[i] == '0' {
+		i++
+		if i < n && data[i] >= '0' && data[i] <= '9' {
+			return 0, false
+		}
+	} else if data[i] >= '1' && data[i] <= '9' {
+		i++
+		for i < n && data[i] >= '0' && data[i] <= '9' {
+			i++
 		}
 	} else {
-		digits = string(trimmed)
+		return 0, false
 	}
-	if len(digits) == 0 || digits[0] < '1' || digits[0] > '9' {
-		return 0, fmt.Errorf("non-positive or malformed integer %q", digits)
-	}
-	for i := 1; i < len(digits); i++ {
-		if digits[i] < '0' || digits[i] > '9' {
-			return 0, fmt.Errorf("non-integer token %q", digits)
+	if i < n && data[i] == '.' {
+		i++
+		if i >= n || data[i] < '0' || data[i] > '9' {
+			return 0, false
+		}
+		for i < n && data[i] >= '0' && data[i] <= '9' {
+			i++
 		}
 	}
-	val, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil || val <= 0 {
-		return 0, fmt.Errorf("out-of-range int64 %q", digits)
+	if i < n && (data[i] == 'e' || data[i] == 'E') {
+		i++
+		if i < n && (data[i] == '+' || data[i] == '-') {
+			i++
+		}
+		if i >= n || data[i] < '0' || data[i] > '9' {
+			return 0, false
+		}
+		for i < n && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
 	}
-	if !isQuoted && val > maxLegacySafeJSONInt64 {
-		return 0, fmt.Errorf("unsafe legacy numeric int64 %q", digits)
+	return i, true
+}
+
+// parseStrictOutboundSessionJSON parses and validates a top-level JSON object using the exact same
+// iterative RFC 8259 grammar, container nesting limit (maxOutboundSessionJSONContainerDepth = 64,
+// counting containers '{' and '[' only), UTF-16 surrogate pair / UTF-8 rules, case-sensitive canonical
+// key matching, and last-wins duplicate key semantics as Redis Lua (R3-3).
+func parseStrictOutboundSessionJSON(data []byte) (map[string]outboundJSONField, error) {
+	const (
+		frameObjStart uint8 = 1
+		frameObjAfter uint8 = 2
+		frameArrStart uint8 = 3
+		frameArrAfter uint8 = 4
+	)
+	n := len(data)
+	i := skipStrictJSONWS(data, 0)
+	if i >= n || data[i] != '{' {
+		return nil, errors.New("outbound session binding must be an object")
 	}
-	return val, nil
+	i++
+
+	var stack [maxOutboundSessionJSONContainerDepth]uint8
+	depth := 1
+	stack[0] = frameObjStart
+	expectValue := false
+	topKey := ""
+	fields := make(map[string]outboundJSONField, 7)
+
+	for depth > 0 {
+		i = skipStrictJSONWS(data, i)
+		if i >= n {
+			return nil, errors.New("unexpected end of outbound session JSON")
+		}
+
+		if expectValue {
+			isTopField := depth == 1 && topKey != ""
+			b := data[i]
+			switch {
+			case b == '{':
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				if depth >= maxOutboundSessionJSONContainerDepth {
+					return nil, errors.New("outbound session JSON exceeds max container nesting depth")
+				}
+				stack[depth] = frameObjStart
+				depth++
+				expectValue = false
+				i++
+			case b == '[':
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				if depth >= maxOutboundSessionJSONContainerDepth {
+					return nil, errors.New("outbound session JSON exceeds max container nesting depth")
+				}
+				stack[depth] = frameArrStart
+				depth++
+				expectValue = false
+				i++
+			case b == '"':
+				nextI, decoded, ok := parseStrictJSONString(data, i, isTopField)
+				if !ok {
+					return nil, errors.New("invalid JSON string in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldString, str: decoded}
+					topKey = ""
+				}
+				i = nextI
+				expectValue = false
+			case b == '-' || (b >= '0' && b <= '9'):
+				nextI, ok := validateStrictJSONNumber(data, i)
+				if !ok {
+					return nil, errors.New("invalid JSON number in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldNumber, raw: string(data[i:nextI])}
+					topKey = ""
+				}
+				i = nextI
+				expectValue = false
+			case b == 't':
+				if i+4 > n || string(data[i:i+4]) != "true" {
+					return nil, errors.New("invalid JSON literal in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				i += 4
+				expectValue = false
+			case b == 'f':
+				if i+5 > n || string(data[i:i+5]) != "false" {
+					return nil, errors.New("invalid JSON literal in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				i += 5
+				expectValue = false
+			case b == 'n':
+				if i+4 > n || string(data[i:i+4]) != "null" {
+					return nil, errors.New("invalid JSON literal in outbound session binding")
+				}
+				if isTopField {
+					fields[topKey] = outboundJSONField{kind: outboundJSONFieldOther}
+					topKey = ""
+				}
+				i += 4
+				expectValue = false
+			default:
+				return nil, errors.New("unexpected token in outbound session JSON value")
+			}
+			continue
+		}
+
+		frame := stack[depth-1]
+		b := data[i]
+		switch frame {
+		case frameObjStart:
+			if b == '}' {
+				i++
+				depth--
+			} else if b == '"' {
+				nextI, keyStr, ok := parseStrictJSONString(data, i, depth == 1)
+				if !ok {
+					return nil, errors.New("invalid JSON object key in outbound session binding")
+				}
+				i = skipStrictJSONWS(data, nextI)
+				if i >= n || data[i] != ':' {
+					return nil, errors.New("expected ':' after object key in outbound session binding")
+				}
+				i++
+				stack[depth-1] = frameObjAfter
+				if depth == 1 {
+					if isOutboundSessionCanonicalKey(keyStr) {
+						topKey = keyStr
+					} else {
+						topKey = ""
+					}
+				}
+				expectValue = true
+			} else {
+				return nil, errors.New("expected object key or '}' in outbound session binding")
+			}
+		case frameObjAfter:
+			if b == '}' {
+				i++
+				depth--
+			} else if b == ',' {
+				i = skipStrictJSONWS(data, i+1)
+				if i >= n || data[i] != '"' {
+					return nil, errors.New("expected object key after ',' in outbound session binding")
+				}
+				nextI, keyStr, ok := parseStrictJSONString(data, i, depth == 1)
+				if !ok {
+					return nil, errors.New("invalid JSON object key in outbound session binding")
+				}
+				i = skipStrictJSONWS(data, nextI)
+				if i >= n || data[i] != ':' {
+					return nil, errors.New("expected ':' after object key in outbound session binding")
+				}
+				i++
+				if depth == 1 {
+					if isOutboundSessionCanonicalKey(keyStr) {
+						topKey = keyStr
+					} else {
+						topKey = ""
+					}
+				}
+				expectValue = true
+			} else {
+				return nil, errors.New("expected ',' or '}' in outbound session binding")
+			}
+		case frameArrStart:
+			if b == ']' {
+				i++
+				depth--
+			} else {
+				stack[depth-1] = frameArrAfter
+				expectValue = true
+			}
+		case frameArrAfter:
+			if b == ']' {
+				i++
+				depth--
+			} else if b == ',' {
+				i++
+				expectValue = true
+			} else {
+				return nil, errors.New("expected ',' or ']' in outbound session binding")
+			}
+		}
+	}
+
+	if skipStrictJSONWS(data, i) != n {
+		return nil, errors.New("trailing characters after outbound session JSON object")
+	}
+	return fields, nil
+}
+
+func parseStrictPositiveInt64Field(f outboundJSONField) (int64, error) {
+	switch f.kind {
+	case outboundJSONFieldString:
+		if !isValidPositiveInt64DecimalStr(f.str, maxOutboundInt64Str) {
+			return 0, fmt.Errorf("invalid positive int64 string %q", f.str)
+		}
+		val, err := strconv.ParseInt(f.str, 10, 64)
+		if err != nil || val <= 0 {
+			return 0, fmt.Errorf("out-of-range int64 %q", f.str)
+		}
+		return val, nil
+	case outboundJSONFieldNumber:
+		if !isValidPositiveInt64DecimalStr(f.raw, maxLegacySafeJSONInt64Str) {
+			return 0, fmt.Errorf("unsafe or non-integer legacy number %q", f.raw)
+		}
+		val, err := strconv.ParseInt(f.raw, 10, 64)
+		if err != nil || val <= 0 {
+			return 0, fmt.Errorf("out-of-range legacy int64 %q", f.raw)
+		}
+		return val, nil
+	default:
+		return 0, errors.New("expected positive integer string or safe integer literal")
+	}
 }
 
 // MarshalJSON 将所有整型标识以精确十进制字符串编码，保证全宽 int64 在 Redis Lua 中无损比较。
@@ -337,66 +828,62 @@ func (b OutboundSessionBinding) MarshalJSON() ([]byte, error) {
 	return json.Marshal(w)
 }
 
-// UnmarshalJSON 兼容精确十进制字符串与旧版精确安全整数 JSON 编码，拒绝小数、零值、非 ASCII/空白/控制字符及溢出。
+// UnmarshalJSON 与 Redis Lua 共用同一套严格 RFC 8259 接收策略（最大容器嵌套深度 64、严格 UTF-16 代理对与 UTF-8、
+// 大小写敏感顶层规范键、后出现覆盖先出现、全宽十进制正整数字符串或安全旧数值、纯可打印非空白 ASCII 令牌）。
 func (b *OutboundSessionBinding) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
+	fields, err := parseStrictOutboundSessionJSON(data)
+	if err != nil {
 		return err
 	}
-	if raw == nil {
-		return errors.New("outbound session binding must be an object")
-	}
-	accRaw, ok := raw["account_id"]
+	accField, ok := fields["account_id"]
 	if !ok {
 		return errors.New("missing account_id")
 	}
-	accID, err := parseStrictPositiveInt64JSON(accRaw)
+	accID, err := parseStrictPositiveInt64Field(accField)
 	if err != nil {
 		return fmt.Errorf("invalid account_id: %w", err)
 	}
-	sidRaw, ok := raw["session_id"]
-	if !ok {
-		return errors.New("missing session_id")
-	}
-	var sid string
-	if err := json.Unmarshal(sidRaw, &sid); err != nil || !IsValidOutboundSessionID(sid) {
+	sidField, ok := fields["session_id"]
+	if !ok || sidField.kind != outboundJSONFieldString || !IsValidOutboundSessionID(sidField.str) {
 		return errors.New("invalid session_id")
 	}
 	var gen int64 = 1
-	if genRaw, exists := raw["gen"]; exists {
-		gen, err = parseStrictPositiveInt64JSON(genRaw)
+	if genField, exists := fields["gen"]; exists {
+		gen, err = parseStrictPositiveInt64Field(genField)
 		if err != nil {
 			return fmt.Errorf("invalid gen: %w", err)
 		}
 	}
 	var verToken string
-	if verRaw, exists := raw["version_token"]; exists {
-		if err := json.Unmarshal(verRaw, &verToken); err != nil || !IsValidOutboundVersionToken(verToken) {
+	if verField, exists := fields["version_token"]; exists {
+		if verField.kind != outboundJSONFieldString || !IsValidOutboundVersionToken(verField.str) {
 			return errors.New("invalid version_token")
 		}
+		verToken = verField.str
 	}
 	var prevAccID int64
-	if prevAccRaw, exists := raw["prev_account_id"]; exists {
-		prevAccID, err = parseStrictPositiveInt64JSON(prevAccRaw)
+	if prevAccField, exists := fields["prev_account_id"]; exists {
+		prevAccID, err = parseStrictPositiveInt64Field(prevAccField)
 		if err != nil {
 			return fmt.Errorf("invalid prev_account_id: %w", err)
 		}
 	}
 	var prevGen int64
-	if prevGenRaw, exists := raw["prev_gen"]; exists {
-		prevGen, err = parseStrictPositiveInt64JSON(prevGenRaw)
+	if prevGenField, exists := fields["prev_gen"]; exists {
+		prevGen, err = parseStrictPositiveInt64Field(prevGenField)
 		if err != nil {
 			return fmt.Errorf("invalid prev_gen: %w", err)
 		}
 	}
 	var prevVerToken string
-	if prevVerRaw, exists := raw["prev_version_token"]; exists {
-		if err := json.Unmarshal(prevVerRaw, &prevVerToken); err != nil || !IsValidOutboundVersionToken(prevVerToken) {
+	if prevVerField, exists := fields["prev_version_token"]; exists {
+		if prevVerField.kind != outboundJSONFieldString || !IsValidOutboundVersionToken(prevVerField.str) {
 			return errors.New("invalid prev_version_token")
 		}
+		prevVerToken = prevVerField.str
 	}
 	b.AccountID = accID
-	b.SessionID = sid
+	b.SessionID = sidField.str
 	b.Gen = gen
 	b.VersionToken = verToken
 	b.PrevAccountID = prevAccID

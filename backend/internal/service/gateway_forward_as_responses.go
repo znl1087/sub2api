@@ -121,6 +121,9 @@ func (s *GatewayService) ForwardAsResponses(
 	isClaudeCode := false
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
+	// 先于会话 CAS 与重试循环解析 TLS 指纹 profile（仅依赖 account），确保最终 CAS 与 DoWithTLS 之间零锁等待（R3-1）。
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
+
 	if shouldMimicClaudeCode {
 		allowHistory := s.settingService == nil || s.settingService.IsClaudeResponsesMessageCacheEnabled(ctx)
 		anthropicBody, err = s.applyClaudeCodeOAuthMimicryToBodyWithErr(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, allowHistory)
@@ -165,7 +168,10 @@ func (s *GatewayService) ForwardAsResponses(
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
-		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		if revalErr := s.revalidateClaudeOAuthAttemptSessionBeforeDispatch(upstreamReq.Context(), c, account); revalErr != nil {
+			return nil, fmt.Errorf("revalidate upstream session: %w", revalErr)
+		}
+		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()

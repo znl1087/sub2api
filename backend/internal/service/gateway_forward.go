@@ -245,6 +245,15 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
+	// 解析 TLS 指纹 profile（同一请求生命周期内不变，且先于任何会话 CAS 与重试循环，
+	// 确保最终发包前 CAS 与 DoWithTLS 之间零锁等待（R3-1）；
+	// 真第一方 Claude Code 透传路径按当前客户端版本单一事实来源解析 TLS profile，避免与旧账号版本分裂）
+	passthroughClientVer := ""
+	if account.IsOAuth() && !shouldMimicClaudeCode && c != nil && c.Request != nil {
+		passthroughClientVer = resolveClaudeOAuthPassthroughClientVersion(c.Request.Header, body)
+	}
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfileForVersion(account, passthroughClientVer)
+
 	if shouldMimicClaudeCode || (account.IsOAuth() && isClaudeCode) {
 		if shouldMimicClaudeCode {
 			// 若第三方 harness（如 t3-code / orca）携带第三方 billing attribution block，
@@ -424,14 +433,6 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 	}
 
-	// 解析 TLS 指纹 profile（同一请求生命周期内不变，避免重试循环中重复解析；
-	// 真第一方 Claude Code 透传路径按当前客户端版本单一事实来源解析 TLS profile，避免与旧账号版本分裂）
-	passthroughClientVer := ""
-	if account.IsOAuth() && !shouldMimicClaudeCode && c != nil && c.Request != nil {
-		passthroughClientVer = resolveClaudeOAuthPassthroughClientVersion(c.Request.Header, body)
-	}
-	tlsProfile := s.tlsFPProfileService.ResolveTLSProfileForVersion(account, passthroughClientVer)
-
 	// 调试日志：记录即将转发的账号信息
 	logger.LegacyPrintf("service.gateway", "[Forward] Using account: ID=%d Name=%s Platform=%s Type=%s TLSFingerprint=%v Proxy=%s",
 		account.ID, account.Name, account.Platform, account.Type, tlsProfile, proxyURL)
@@ -489,6 +490,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 		// 记录本次实际发送的 wire body；只有请求成功后才写回 ParsedRequest，避免 400 retry 基于已签名 CCH 再改写。
 		lastWireBody = wireBody
+
+		// 紧邻上游发包边界执行最终代次 CAS 校验（R3-1）：此时全部阻塞操作（含 GetOutboundMessageAccount、
+		// SUB2API_DEBUG_GATEWAY_BODY 同步快照写出与 TLS profile 解析）均已完成。
+		if err := s.revalidateClaudeOAuthAttemptSessionBeforeDispatch(upstreamReq.Context(), c, account); err != nil {
+			return nil, err
+		}
 
 		// 发送请求
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
@@ -579,6 +586,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 						return nil, buildErr
 					}
 					if buildErr == nil {
+						if revalErr := s.revalidateClaudeOAuthAttemptSessionBeforeDispatch(retryReq.Context(), c, account); revalErr != nil {
+							return nil, revalErr
+						}
 						retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 						if retryErr == nil {
 							if retryResp.StatusCode < 400 {
@@ -626,6 +636,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 										return nil, buildErr2
 									}
 									if buildErr2 == nil {
+										if revalErr2 := s.revalidateClaudeOAuthAttemptSessionBeforeDispatch(retryReq2.Context(), c, account); revalErr2 != nil {
+											return nil, revalErr2
+										}
 										retryResp2, retryErr2 := s.httpUpstream.DoWithTLS(retryReq2, proxyURL, account.ID, account.Concurrency, tlsProfile)
 										if retryErr2 == nil {
 											if retryResp2.StatusCode < 400 {
@@ -713,6 +726,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 							return nil, buildErr
 						}
 						if buildErr == nil {
+							if revalErr := s.revalidateClaudeOAuthAttemptSessionBeforeDispatch(budgetRetryReq.Context(), c, account); revalErr != nil {
+								return nil, revalErr
+							}
 							budgetRetryResp, retryErr := s.httpUpstream.DoWithTLS(budgetRetryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 							if retryErr == nil {
 								if budgetRetryResp.StatusCode < 400 {

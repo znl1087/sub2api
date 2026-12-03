@@ -94,6 +94,8 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	if s.settingService != nil {
 		enableFP, enableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
+	injectionEnabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx)
+	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
 	var fpForDeviceID *Fingerprint
 	if account.IsOAuth() && s.identityService != nil {
 		// 1. 获取或创建指纹（包含持久化 device_id 与清洗后的第一方 UA）。
@@ -176,7 +178,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	//     版本一致的 system 与 tools，严禁拿旧版 accountProfile 覆写；
 	//   - OAuth mimicry（tokenType == "oauth" && mimicClaudeCode）按 accountProfile 同步 system 与缺失 tools；
 	//   - 普通非直通 Anthropic API Key 转发（tokenType != "oauth"）保留基线的缺失 tools 回填行为。
-	if injectionEnabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx); injectionEnabled {
+	if injectionEnabled {
 		if tokenType == "oauth" && mimicClaudeCode {
 			body = applyClaudeVersionSystemPromptForVersion(body, accountProfile, modelID, ExtractCLIVersion(outboundUA))
 			if !isAnthropicFableModel(modelID) || accountProfile.HasExplicitPromptVariant(modelID) {
@@ -205,7 +207,6 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	//      被 Anthropic 判 third-party）
 	//   4) NewRequest（body 至此最终敲定）
 	//   5) 透传白名单 / fingerprint / mimic header / 写入 finalBeta
-	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
 	effectiveDropSet := mergeDropSets(policyFilterSet)
 	finalBetaHeader, finalBetaShouldSet := s.computeFinalAnthropicBeta(
 		tokenType, mimicClaudeCode, modelID, clientHeaders, body, effectiveDropSet, effectiveProfile.BetasForModel(modelID),
@@ -348,23 +349,20 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
 
-	// 最终发包前代次 CAS 校验（R3-1）：在全部阻塞式请求构造（含 GetOutboundMessageAccount 归属查询）
-	// 完成后、紧邻上游 HTTP 发包前校验共享代次与 version_token，杜绝发送过时 SID。
-	if account.IsOAuth() && s.identityService != nil {
-		if err := s.revalidateClaudeOAuthAttemptSessionForDispatch(ctx, c, account, attemptSession); err != nil {
-			return nil, nil, err
-		}
-	}
-
 	// === DEBUG: 打印上游转发请求（headers + body 摘要），与 CLIENT_ORIGINAL 对比 ===
-	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
+	// 注意：SUB2API_DEBUG_GATEWAY_BODY 为同步文件写入（可能阻塞在 FIFO/慢磁盘上）；
+	// 最终发包前代次 CAS 校验（R3-1）已移至紧邻 httpUpstream.Do / DoWithTLS 之前执行，
+	// 此处若确实写出调试快照则标记阻塞位，确保首次尝试在调试模式下也会在发包边界重验。
+	if s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
 		"url":                 req.URL.String(),
 		"token_type":          tokenType,
 		"mimic_claude_code":   strconv.FormatBool(mimicClaudeCode),
 		"fingerprint_applied": strconv.FormatBool(fingerprint != nil),
 		"enable_fp":           strconv.FormatBool(enableFP),
 		"enable_mpt":          strconv.FormatBool(enableMPT),
-	})
+	}) {
+		markClaudeOAuthBlockedAfterSessionResolve(c)
+	}
 
 	// Always capture a compact fingerprint line for later error diagnostics.
 	// We only print it when needed (or when the explicit debug flag is enabled).
@@ -373,6 +371,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 	if s.debugClaudeMimicEnabled() {
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)
+		markClaudeOAuthBlockedAfterSessionResolve(c)
 	}
 
 	return req, body, nil

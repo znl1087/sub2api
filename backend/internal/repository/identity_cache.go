@@ -107,18 +107,29 @@ func (c *identityCache) SetMaskedSessionID(ctx context.Context, accountID int64,
 }
 
 // outboundSessionLuaHelpers 是 observeOutboundSessionScript 与 resolveAndBindOutboundSessionScript 共用的
-// 严格 RFC 8259 JSON 语法校验器与字段解析器（R2-4 / R3-2 / R3-3）：
-//   - 在调用 cjson.decode 与任何 EXPIRE / 返回之前，先对完整原始存储载荷执行递归下降 RFC 8259 校验，
-//     彻底拒绝 Redis 6 cjson 宽松接受的非标准字面量（NaN / Infinity / -Infinity / 前导零 01 / 尾逗号 / 未转义控制字符等），
-//     并限制最大嵌套深度 64 防止畸形载荷耗尽 Lua 栈；
-//   - 所有整型字段（account_id / gen / prev_account_id / prev_gen）以精确十进制正整数字符串保存与比较，
-//     对旧版数值字段校验原始顶层字面量必须为安全正整数（[1, 2^53-1] 且无小数/指数）；
+// 严格 RFC 8259 迭代式 JSON 解析器与字段校验器（R2-4 / R3-2 / R3-3），与 Go OutboundSessionBinding.UnmarshalJSON
+// 逐字节对齐，完全不依赖 cjson.decode 解析存储记录：
+//   - 显式迭代容器栈，仅对容器（'{' 和 '['）计深，最大容器嵌套深度 64（根对象为 1，根内 63 层数组合计 64 接受、64 层合计 65 拒绝），零 Lua 调用栈递归风险；
+//   - 严格校验所有字符串（任意层级的键与值）中的转义序列、UTF-16 代理对（拒绝孤立高/低代理，接受合法代理对）与原始 RFC 3629 UTF-8 字节序列；
+//   - 顶层 7 个规范字段精确大小写敏感匹配、后出现覆盖先出现（含 \uXXXX 转义键）；
+//   - 所有整型字段以纯十进制正整数字符串校验（字符串 [1, 2^63-1]，旧数值字面量 [1, 2^53-1] 且无小数/指数），不经过 IEEE-754 double；
 //   - session_id 与 version_token 统一校验为长度 1..128 的纯可打印非空白 ASCII（0x21..0x7e）。
 const outboundSessionLuaHelpers = `
 local MAX_INT64_STR = "9223372036854775807"
-local MAX_JSON_DEPTH = 64
+local MAX_SAFE_LEGACY_INT64_STR = "9007199254740991"
+local MAX_JSON_CONTAINER_DEPTH = 64
 
-local function is_valid_pos_int64_str(s)
+local CANONICAL_KEYS = {
+	account_id = true,
+	session_id = true,
+	gen = true,
+	version_token = true,
+	prev_account_id = true,
+	prev_gen = true,
+	prev_version_token = true,
+}
+
+local function is_valid_pos_decimal_str(s, max_str)
 	if type(s) ~= "string" then
 		return false
 	end
@@ -126,13 +137,18 @@ local function is_valid_pos_int64_str(s)
 		return false
 	end
 	local n = #s
-	if n > 19 then
+	local max_n = #max_str
+	if n > max_n then
 		return false
 	end
-	if n == 19 and s > MAX_INT64_STR then
+	if n == max_n and s > max_str then
 		return false
 	end
 	return true
+end
+
+local function is_valid_pos_int64_str(s)
+	return is_valid_pos_decimal_str(s, MAX_INT64_STR)
 end
 
 local function inc_pos_int64_str(s)
@@ -192,47 +208,200 @@ local function is_digit(b)
 	return b ~= nil and b >= 48 and b <= 57
 end
 
-local function is_hex_digit(b)
-	return b ~= nil and ((b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102))
-end
-
-local function validate_json_string(s, i, n)
-	if i > n or string.byte(s, i) ~= 34 then
+local function parse_hex4(s, i, n)
+	if i + 3 > n then
 		return nil
 	end
+	local val = 0
+	for k = 0, 3 do
+		local b = string.byte(s, i + k)
+		local d
+		if b >= 48 and b <= 57 then
+			d = b - 48
+		elseif b >= 65 and b <= 70 then
+			d = b - 55
+		elseif b >= 97 and b <= 102 then
+			d = b - 87
+		else
+			return nil
+		end
+		val = val * 16 + d
+	end
+	return val
+end
+
+local function encode_utf8(cp)
+	if cp <= 127 then
+		return string.char(cp)
+	elseif cp <= 2047 then
+		local b1 = 192 + math.floor(cp / 64)
+		local b2 = 128 + (cp % 64)
+		return string.char(b1, b2)
+	elseif cp <= 65535 then
+		local b1 = 224 + math.floor(cp / 4096)
+		local b2 = 128 + (math.floor(cp / 64) % 64)
+		local b3 = 128 + (cp % 64)
+		return string.char(b1, b2, b3)
+	else
+		local b1 = 240 + math.floor(cp / 262144)
+		local b2 = 128 + (math.floor(cp / 4096) % 64)
+		local b3 = 128 + (math.floor(cp / 64) % 64)
+		local b4 = 128 + (cp % 64)
+		return string.char(b1, b2, b3, b4)
+	end
+end
+
+local function parse_json_string(s, i, n, need_decode)
+	if i > n or string.byte(s, i) ~= 34 then
+		return nil, nil
+	end
 	i = i + 1
+	local parts = nil
+	local seg_start = i
+	if need_decode then
+		parts = {}
+	end
 	while i <= n do
 		local b = string.byte(s, i)
 		if b == 34 then
-			return i + 1
+			if not need_decode then
+				return i + 1, nil
+			end
+			if #parts == 0 then
+				return i + 1, string.sub(s, seg_start, i - 1)
+			end
+			if i > seg_start then
+				parts[#parts + 1] = string.sub(s, seg_start, i - 1)
+			end
+			return i + 1, table.concat(parts)
 		elseif b < 32 then
-			return nil
+			return nil, nil
 		elseif b == 92 then
+			if need_decode and i > seg_start then
+				parts[#parts + 1] = string.sub(s, seg_start, i - 1)
+			end
 			if i + 1 > n then
-				return nil
+				return nil, nil
 			end
 			local esc = string.byte(s, i + 1)
-			if esc == 34 or esc == 92 or esc == 47 or esc == 98 or esc == 102 or esc == 110 or esc == 114 or esc == 116 then
+			if esc == 34 then
+				if need_decode then parts[#parts + 1] = string.char(34) end
+				i = i + 2
+			elseif esc == 92 then
+				if need_decode then parts[#parts + 1] = string.char(92) end
+				i = i + 2
+			elseif esc == 47 then
+				if need_decode then parts[#parts + 1] = string.char(47) end
+				i = i + 2
+			elseif esc == 98 then
+				if need_decode then parts[#parts + 1] = string.char(8) end
+				i = i + 2
+			elseif esc == 102 then
+				if need_decode then parts[#parts + 1] = string.char(12) end
+				i = i + 2
+			elseif esc == 110 then
+				if need_decode then parts[#parts + 1] = string.char(10) end
+				i = i + 2
+			elseif esc == 114 then
+				if need_decode then parts[#parts + 1] = string.char(13) end
+				i = i + 2
+			elseif esc == 116 then
+				if need_decode then parts[#parts + 1] = string.char(9) end
 				i = i + 2
 			elseif esc == 117 then
-				if i + 5 > n then
-					return nil
+				local u1 = parse_hex4(s, i + 2, n)
+				if not u1 then
+					return nil, nil
 				end
-				if not (is_hex_digit(string.byte(s, i + 2)) and
-					is_hex_digit(string.byte(s, i + 3)) and
-					is_hex_digit(string.byte(s, i + 4)) and
-					is_hex_digit(string.byte(s, i + 5))) then
-					return nil
+				if u1 >= 56320 and u1 <= 57343 then
+					-- 孤立低代理（U+DC00..U+DFFF）：拒绝
+					return nil, nil
 				end
+				local cp = u1
 				i = i + 6
+				if u1 >= 55296 and u1 <= 56319 then
+					-- 高代理（U+D800..U+DBFF）必须紧跟合法低代理 \uDC00..\uDFFF
+					if i + 5 > n or string.byte(s, i) ~= 92 or string.byte(s, i + 1) ~= 117 then
+						return nil, nil
+					end
+					local u2 = parse_hex4(s, i + 2, n)
+					if not u2 or u2 < 56320 or u2 > 57343 then
+						return nil, nil
+					end
+					cp = 65536 + (u1 - 55296) * 1024 + (u2 - 56320)
+					i = i + 6
+				end
+				if need_decode then
+					parts[#parts + 1] = encode_utf8(cp)
+				end
 			else
-				return nil
+				return nil, nil
 			end
-		else
+			if need_decode then
+				seg_start = i
+			end
+		elseif b < 128 then
 			i = i + 1
+		else
+			-- 严格 RFC 3629 UTF-8 校验（拒绝过长编码、超 U+10FFFF 与原始 UTF-8 代理码点）
+			if b >= 194 and b <= 223 then
+				if i + 1 > n then
+					return nil, nil
+				end
+				local b2 = string.byte(s, i + 1)
+				if b2 < 128 or b2 > 191 then
+					return nil, nil
+				end
+				i = i + 2
+			elseif b >= 224 and b <= 239 then
+				if i + 2 > n then
+					return nil, nil
+				end
+				local b2 = string.byte(s, i + 1)
+				local b3 = string.byte(s, i + 2)
+				if b3 < 128 or b3 > 191 then
+					return nil, nil
+				end
+				if b == 224 then
+					if b2 < 160 or b2 > 191 then
+						return nil, nil
+					end
+				elseif b == 237 then
+					if b2 < 128 or b2 > 159 then
+						return nil, nil
+					end
+				elseif b2 < 128 or b2 > 191 then
+					return nil, nil
+				end
+				i = i + 3
+			elseif b >= 240 and b <= 244 then
+				if i + 3 > n then
+					return nil, nil
+				end
+				local b2 = string.byte(s, i + 1)
+				local b3 = string.byte(s, i + 2)
+				local b4 = string.byte(s, i + 3)
+				if b3 < 128 or b3 > 191 or b4 < 128 or b4 > 191 then
+					return nil, nil
+				end
+				if b == 240 then
+					if b2 < 144 or b2 > 191 then
+						return nil, nil
+					end
+				elseif b == 244 then
+					if b2 < 128 or b2 > 143 then
+						return nil, nil
+					end
+				elseif b2 < 128 or b2 > 191 then
+					return nil, nil
+				end
+				i = i + 4
+			else
+				return nil, nil
+			end
 		end
 	end
-	return nil
+	return nil, nil
 end
 
 local function validate_json_number(s, i, n)
@@ -289,122 +458,8 @@ local function validate_json_number(s, i, n)
 	return i
 end
 
-local validate_json_value
-
-local function validate_json_array(s, i, n, depth)
-	if depth > MAX_JSON_DEPTH or i > n or string.byte(s, i) ~= 91 then
-		return nil
-	end
-	i = skip_json_ws(s, i + 1, n)
-	if i <= n and string.byte(s, i) == 93 then
-		return i + 1
-	end
-	while i <= n do
-		local next_i = validate_json_value(s, i, n, depth + 1)
-		if not next_i then
-			return nil
-		end
-		i = skip_json_ws(s, next_i, n)
-		if i > n then
-			return nil
-		end
-		local sep = string.byte(s, i)
-		if sep == 93 then
-			return i + 1
-		elseif sep == 44 then
-			i = skip_json_ws(s, i + 1, n)
-		else
-			return nil
-		end
-	end
-	return nil
-end
-
-local function validate_json_object(s, i, n, depth, collect_fields)
-	if depth > MAX_JSON_DEPTH or i > n or string.byte(s, i) ~= 123 then
-		return nil, nil
-	end
-	local fields = nil
-	if collect_fields then
-		fields = {}
-	end
-	i = skip_json_ws(s, i + 1, n)
-	if i <= n and string.byte(s, i) == 125 then
-		return i + 1, fields
-	end
-	while i <= n do
-		local key_end = validate_json_string(s, i, n)
-		if not key_end then
-			return nil, nil
-		end
-		local key_raw = string.sub(s, i, key_end - 1)
-		i = skip_json_ws(s, key_end, n)
-		if i > n or string.byte(s, i) ~= 58 then
-			return nil, nil
-		end
-		i = skip_json_ws(s, i + 1, n)
-		local val_start = i
-		local val_end = validate_json_value(s, i, n, depth + 1)
-		if not val_end then
-			return nil, nil
-		end
-		if collect_fields then
-			local key_ok, key_name = pcall(cjson.decode, key_raw)
-			if not key_ok or type(key_name) ~= "string" then
-				return nil, nil
-			end
-			fields[key_name] = string.sub(s, val_start, val_end - 1)
-		end
-		i = skip_json_ws(s, val_end, n)
-		if i > n then
-			return nil, nil
-		end
-		local sep = string.byte(s, i)
-		if sep == 125 then
-			return i + 1, fields
-		elseif sep == 44 then
-			i = skip_json_ws(s, i + 1, n)
-		else
-			return nil, nil
-		end
-	end
-	return nil, nil
-end
-
-validate_json_value = function(s, i, n, depth)
-	if depth > MAX_JSON_DEPTH or i > n then
-		return nil
-	end
-	local b = string.byte(s, i)
-	if b == 34 then
-		return validate_json_string(s, i, n)
-	elseif b == 123 then
-		local next_i = validate_json_object(s, i, n, depth, false)
-		return next_i
-	elseif b == 91 then
-		return validate_json_array(s, i, n, depth)
-	elseif b == 45 or (b >= 48 and b <= 57) then
-		return validate_json_number(s, i, n)
-	elseif b == 116 then
-		if i + 3 <= n and string.sub(s, i, i + 3) == "true" then
-			return i + 4
-		end
-		return nil
-	elseif b == 102 then
-		if i + 4 <= n and string.sub(s, i, i + 4) == "false" then
-			return i + 5
-		end
-		return nil
-	elseif b == 110 then
-		if i + 3 <= n and string.sub(s, i, i + 3) == "null" then
-			return i + 4
-		end
-		return nil
-	end
-	return nil
-end
-
--- 对完整原始 JSON 字符串做严格 RFC 8259 校验并提取顶层对象字段字面量（拒绝数组、尾随垃圾、NaN/Infinity/01 等）。
+-- 显式迭代栈解析顶层 JSON 对象，仅统计容器深度（MAX_JSON_CONTAINER_DEPTH = 64），
+-- 不调用 cjson.decode，直接提取并解转义 7 个顶层规范字段（精确大小写匹配 + 后出现覆盖先出现）。
 local function parse_and_validate_top_level_json(s)
 	if type(s) ~= "string" then
 		return nil
@@ -414,40 +469,205 @@ local function parse_and_validate_top_level_json(s)
 	if i > n or string.byte(s, i) ~= 123 then
 		return nil
 	end
-	local next_i, fields = validate_json_object(s, i, n, 1, true)
-	if not next_i then
-		return nil
+	i = i + 1
+
+	-- 1 = OBJ_START, 2 = OBJ_AFTER_VAL, 3 = ARR_START, 4 = ARR_AFTER_VAL
+	local stack = { 1 }
+	local depth = 1
+	local expect_value = false
+	local top_key = nil
+	local fields = {}
+
+	while depth > 0 do
+		i = skip_json_ws(s, i, n)
+		if i > n then
+			return nil
+		end
+
+		if expect_value then
+			local is_top_field = (depth == 1 and top_key ~= nil)
+			local b = string.byte(s, i)
+			if b == 123 then
+				if is_top_field then
+					fields[top_key] = { kind = "other" }
+					top_key = nil
+				end
+				depth = depth + 1
+				if depth > MAX_JSON_CONTAINER_DEPTH then
+					return nil
+				end
+				stack[depth] = 1
+				expect_value = false
+				i = i + 1
+			elseif b == 91 then
+				if is_top_field then
+					fields[top_key] = { kind = "other" }
+					top_key = nil
+				end
+				depth = depth + 1
+				if depth > MAX_JSON_CONTAINER_DEPTH then
+					return nil
+				end
+				stack[depth] = 3
+				expect_value = false
+				i = i + 1
+			elseif b == 34 then
+				local next_i, decoded = parse_json_string(s, i, n, is_top_field)
+				if not next_i then
+					return nil
+				end
+				if is_top_field then
+					fields[top_key] = { kind = "string", val = decoded }
+					top_key = nil
+				end
+				i = next_i
+				expect_value = false
+			elseif b == 45 or (b >= 48 and b <= 57) then
+				local next_i = validate_json_number(s, i, n)
+				if not next_i then
+					return nil
+				end
+				if is_top_field then
+					fields[top_key] = { kind = "number", raw = string.sub(s, i, next_i - 1) }
+					top_key = nil
+				end
+				i = next_i
+				expect_value = false
+			elseif b == 116 then
+				if i + 3 > n or string.sub(s, i, i + 3) ~= "true" then
+					return nil
+				end
+				if is_top_field then
+					fields[top_key] = { kind = "other" }
+					top_key = nil
+				end
+				i = i + 4
+				expect_value = false
+			elseif b == 102 then
+				if i + 4 > n or string.sub(s, i, i + 4) ~= "false" then
+					return nil
+				end
+				if is_top_field then
+					fields[top_key] = { kind = "other" }
+					top_key = nil
+				end
+				i = i + 5
+				expect_value = false
+			elseif b == 110 then
+				if i + 3 > n or string.sub(s, i, i + 3) ~= "null" then
+					return nil
+				end
+				if is_top_field then
+					fields[top_key] = { kind = "other" }
+					top_key = nil
+				end
+				i = i + 4
+				expect_value = false
+			else
+				return nil
+			end
+		else
+			local frame = stack[depth]
+			local b = string.byte(s, i)
+			if frame == 1 then
+				if b == 125 then
+					i = i + 1
+					depth = depth - 1
+				elseif b == 34 then
+					local next_i, key_str = parse_json_string(s, i, n, depth == 1)
+					if not next_i then
+						return nil
+					end
+					i = skip_json_ws(s, next_i, n)
+					if i > n or string.byte(s, i) ~= 58 then
+						return nil
+					end
+					i = i + 1
+					stack[depth] = 2
+					if depth == 1 then
+						if CANONICAL_KEYS[key_str] then
+							top_key = key_str
+						else
+							top_key = nil
+						end
+					end
+					expect_value = true
+				else
+					return nil
+				end
+			elseif frame == 2 then
+				if b == 125 then
+					i = i + 1
+					depth = depth - 1
+				elseif b == 44 then
+					i = skip_json_ws(s, i + 1, n)
+					if i > n or string.byte(s, i) ~= 34 then
+						return nil
+					end
+					local next_i, key_str = parse_json_string(s, i, n, depth == 1)
+					if not next_i then
+						return nil
+					end
+					i = skip_json_ws(s, next_i, n)
+					if i > n or string.byte(s, i) ~= 58 then
+						return nil
+					end
+					i = i + 1
+					if depth == 1 then
+						if CANONICAL_KEYS[key_str] then
+							top_key = key_str
+						else
+							top_key = nil
+						end
+					end
+					expect_value = true
+				else
+					return nil
+				end
+			elseif frame == 3 then
+				if b == 93 then
+					i = i + 1
+					depth = depth - 1
+				else
+					stack[depth] = 4
+					expect_value = true
+				end
+			else
+				if b == 93 then
+					i = i + 1
+					depth = depth - 1
+				elseif b == 44 then
+					i = i + 1
+					expect_value = true
+				else
+					return nil
+				end
+			end
+		end
 	end
-	if skip_json_ws(s, next_i, n) ~= n + 1 then
+
+	if skip_json_ws(s, i, n) ~= n + 1 then
 		return nil
 	end
 	return fields
 end
 
-local function parse_pos_int64_field(v, raw_val, missing_default)
-	if v == nil then
-		if raw_val ~= nil then
-			-- 显式 JSON null（如 "gen":null）：一律按损坏字段拒绝
-			return nil, false, false
-		end
+local function parse_pos_int64_field(field, missing_default)
+	if field == nil then
 		if missing_default ~= nil then
 			return missing_default, true, true
 		end
 		return nil, false, false
 	end
-	if type(v) == "string" then
-		if is_valid_pos_int64_str(v) then
-			return v, true, false
+	if field.kind == "string" then
+		if is_valid_pos_decimal_str(field.val, MAX_INT64_STR) then
+			return field.val, true, false
 		end
 		return nil, false, false
 	end
-	if type(v) == "number" then
-		-- 严禁仅凭 IEEE-754 double 判断旧数值字段：必须校验原始 JSON 顶层字面量为纯正整数，
-		-- 拒绝 1.00000000000000001 / 1.0 / 1e0 / 1.5 等非整数字面量，并限制在安全整数范围 [1, 2^53-1] 内。
-		if raw_val ~= nil and is_valid_pos_int64_str(raw_val) and
-			v >= 1 and v <= 9007199254740991 and math.floor(v) == v and
-			string.format("%.0f", v) == raw_val then
-			return raw_val, true, true
+	if field.kind == "number" then
+		if is_valid_pos_decimal_str(field.raw, MAX_SAFE_LEGACY_INT64_STR) then
+			return field.raw, true, true
 		end
 		return nil, false, false
 	end
@@ -455,39 +675,52 @@ local function parse_pos_int64_field(v, raw_val, missing_default)
 end
 
 local function parse_and_validate_outbound_record(raw)
-	local rawFields = parse_and_validate_top_level_json(raw)
-	if not rawFields then
-		return nil
-	end
-	local ok, stored = pcall(cjson.decode, raw)
-	if not ok or type(stored) ~= "table" then
+	local fields = parse_and_validate_top_level_json(raw)
+	if not fields then
 		return nil
 	end
 
-	local storedAcc, accOK, accMigrated = parse_pos_int64_field(stored["account_id"], rawFields["account_id"], nil)
-	local storedSID = stored["session_id"]
-	local sidOK = is_valid_ascii_token(storedSID)
-	local storedGen, genOK, genMigrated = parse_pos_int64_field(stored["gen"], rawFields["gen"], "1")
+	local storedAcc, accOK, accMigrated = parse_pos_int64_field(fields["account_id"], nil)
+
+	local sidField = fields["session_id"]
+	local storedSID = ""
+	local sidOK = false
+	if sidField ~= nil and sidField.kind == "string" and is_valid_ascii_token(sidField.val) then
+		storedSID = sidField.val
+		sidOK = true
+	end
+
+	local storedGen, genOK, genMigrated = parse_pos_int64_field(fields["gen"], "1")
 
 	local storedVer, verOK, verMigrated = "", true, true
-	if stored["version_token"] ~= nil or rawFields["version_token"] ~= nil then
-		storedVer = stored["version_token"]
-		verOK = is_valid_ascii_token(storedVer)
+	local verField = fields["version_token"]
+	if verField ~= nil then
 		verMigrated = false
+		if verField.kind == "string" and is_valid_ascii_token(verField.val) then
+			storedVer = verField.val
+			verOK = true
+		else
+			verOK = false
+		end
 	end
 
 	local prevAcc, prevAccOK, prevAccMigrated = "", true, false
-	if stored["prev_account_id"] ~= nil or rawFields["prev_account_id"] ~= nil then
-		prevAcc, prevAccOK, prevAccMigrated = parse_pos_int64_field(stored["prev_account_id"], rawFields["prev_account_id"], nil)
+	if fields["prev_account_id"] ~= nil then
+		prevAcc, prevAccOK, prevAccMigrated = parse_pos_int64_field(fields["prev_account_id"], nil)
 	end
 	local prevGen, prevGenOK, prevGenMigrated = "", true, false
-	if stored["prev_gen"] ~= nil or rawFields["prev_gen"] ~= nil then
-		prevGen, prevGenOK, prevGenMigrated = parse_pos_int64_field(stored["prev_gen"], rawFields["prev_gen"], nil)
+	if fields["prev_gen"] ~= nil then
+		prevGen, prevGenOK, prevGenMigrated = parse_pos_int64_field(fields["prev_gen"], nil)
 	end
 	local prevVer, prevVerOK = "", true
-	if stored["prev_version_token"] ~= nil or rawFields["prev_version_token"] ~= nil then
-		prevVer = stored["prev_version_token"]
-		prevVerOK = is_valid_ascii_token(prevVer)
+	local prevVerField = fields["prev_version_token"]
+	if prevVerField ~= nil then
+		if prevVerField.kind == "string" and is_valid_ascii_token(prevVerField.val) then
+			prevVer = prevVerField.val
+			prevVerOK = true
+		else
+			prevVerOK = false
+		end
 	end
 
 	if not accOK or not sidOK or not genOK or not verOK or not prevAccOK or not prevGenOK or not prevVerOK then

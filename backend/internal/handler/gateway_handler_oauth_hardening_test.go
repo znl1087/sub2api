@@ -1790,6 +1790,229 @@ func runHandlerR4ColdMPTSuite(t *testing.T, rdbAdmin, rdbClient *redis.Client) {
 	}
 }
 
+// runHandlerR5ColdPassthroughAllShapesSuite verifies Blocker 2 (R3-4) across all 7 cold-start
+// session identification shapes plus generic session-id / partial legacy metadata under both
+// empty and configured account UUIDs, while keeping genuine opaque user IDs distinct.
+func runHandlerR5ColdPassthroughAllShapesSuite(t *testing.T, rdbAdmin, rdbClient *redis.Client) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	actor := service.NewIdentityService(repository.NewIdentityCache(rdbAdmin))
+	group := &service.Group{ID: 9960, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+	accA := newHandlerOAuthAccount(9961, group.ID, 1, strings.Repeat("aa", 32), "")
+	const apiKey = 9969
+	const messagesPath = "/v1/messages"
+	const countPath = "/v1/messages/count_tokens"
+	const single = `[{"role":"user","content":"one"}]`
+	const history = `[{"role":"user","content":"one"},{"role":"assistant","content":"two"},{"role":"user","content":"three"}]`
+
+	type wireIdentity struct{ metadata, sid string }
+	shapes := []string{
+		"standard",
+		"header_only",
+		"multi_turn",
+		"count_tokens",
+		"missing_device_with_header",
+		"missing_device_without_header",
+		"generic_session_header_only",
+		"generic_session_hyphen_header_only",
+		"partial_legacy_without_header",
+	}
+
+	for _, bUUID := range []struct{ label, uuid string }{{"both_empty", ""}, {"B_configured", "r5-review-B"}} {
+		for _, shape := range shapes {
+			t.Run(bUUID.label+"/"+shape, func(t *testing.T) {
+				accB := newHandlerOAuthAccount(9962, group.ID, 2, strings.Repeat("bb", 32), bUUID.uuid)
+				sid := uuid.NewString()
+				inbound := service.FormatMetadataUserID(strings.Repeat("aa", 32), "", sid, "2.1.332")
+				unverifiedJSON := fmt.Sprintf(`{"account_uuid":"","session_id":%q}`, sid)
+				partialLegacy := "user_baddevice_account__session_" + sid
+
+				var (
+					wireMu sync.Mutex
+					calls  int
+					wire   wireIdentity
+				)
+				upstream := r3UpstreamHook(func(req *http.Request) (*http.Response, error) {
+					body, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					wireMu.Lock()
+					calls++
+					callNum := calls
+					wire = wireIdentity{
+						metadata: gjson.GetBytes(body, "metadata.user_id").String(),
+						sid:      req.Header.Get("X-Claude-Code-Session-Id"),
+					}
+					wireMu.Unlock()
+					if req.URL.Path == countPath {
+						return makeHandlerResp(http.StatusOK, `{"input_tokens":21}`), nil
+					}
+					return makeHandlerResp(http.StatusOK, fmt.Sprintf(`{"id":"msg_r5_%s_%d","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`, sid, callNum)), nil
+				})
+				hA := buildHandlerR4WithCache(t, group, accA, nil, repository.NewIdentityCache(rdbClient), &handlerR4MPTSettingRepo{}, upstream)
+				hB := buildHandlerR4WithCache(t, group, accB, nil, repository.NewIdentityCache(rdbClient), &handlerR4MPTSettingRepo{}, upstream)
+
+				send := func(h *GatewayHandler, path, turns, metadata string, ccHeader bool, extraHeaderName string) (*service.OutboundSessionBinding, wireIdentity, string) {
+					t.Helper()
+					field := ""
+					if metadata != "" {
+						field = fmt.Sprintf(`"metadata":{"user_id":%q},`, metadata)
+					}
+					body := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":64,%s"messages":%s}`, field, turns)
+					c, rec := makeR2HandlerGinContext(group, path, body, apiKey)
+					if ccHeader {
+						c.Request.Header.Set("X-Claude-Code-Session-Id", sid)
+					} else {
+						c.Request.Header.Del("X-Claude-Code-Session-Id")
+					}
+					if extraHeaderName != "" {
+						c.Request.Header.Set(extraHeaderName, sid)
+					}
+					key := service.ExtractRawOAuthSessionIdentity(c, []byte(body), nil).ClientSessionKey
+					wireMu.Lock()
+					prevCalls := calls
+					wireMu.Unlock()
+					if path == countPath {
+						h.CountTokens(c)
+					} else {
+						h.Messages(c)
+					}
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+					wireMu.Lock()
+					gotCalls, gotWire := calls, wire
+					wireMu.Unlock()
+					require.Equal(t, prevCalls+1, gotCalls)
+					current, err := actor.ObserveOutboundSession(ctx, key)
+					require.NoError(t, err)
+					require.NotNil(t, current)
+					return current, gotWire, key
+				}
+
+				first, firstWire, rootKey := send(hA, messagesPath, single, inbound, true, "")
+				require.EqualValues(t, accA.ID, first.AccountID)
+				require.EqualValues(t, 1, first.Gen)
+				require.Equal(t, wireIdentity{inbound, sid}, firstWire)
+
+				switched, switchedWire, _ := send(hB, messagesPath, history, inbound, true, "")
+				require.EqualValues(t, accB.ID, switched.AccountID)
+				require.EqualValues(t, 2, switched.Gen)
+				require.Equal(t, switched.SessionID, switchedWire.sid)
+				require.NotEqual(t, sid, switchedWire.sid)
+
+				redisKey := fmt.Sprintf("claude_outbound_session:%x", sha256.Sum256([]byte("sub2api:claude-outbound-session:v1:"+rootKey)))
+				removed, err := rdbAdmin.Del(ctx, redisKey).Result()
+				require.NoError(t, err)
+				require.EqualValues(t, 1, removed)
+
+				path, turns, metadata, ccHeader, extraHdr := messagesPath, single, inbound, true, ""
+				followerMetadata, followerHeader := inbound, true
+				switch shape {
+				case "header_only":
+					metadata = ""
+				case "multi_turn":
+					turns = history
+				case "count_tokens":
+					path = countPath
+				case "generic_session_header_only":
+					metadata, ccHeader, extraHdr = "", false, "session_id"
+				case "generic_session_hyphen_header_only":
+					metadata, ccHeader, extraHdr = "", false, "session-id"
+				case "missing_device_with_header":
+					metadata = unverifiedJSON
+				case "missing_device_without_header":
+					metadata, ccHeader = unverifiedJSON, false
+					followerMetadata, followerHeader = unverifiedJSON, false
+				case "partial_legacy_without_header":
+					metadata, ccHeader = partialLegacy, false
+					followerMetadata, followerHeader = partialLegacy, false
+				}
+
+				cold, coldWire, coldKey := send(hB, path, turns, metadata, ccHeader, extraHdr)
+				follower, followerWire, followerKey := send(hB, messagesPath, history, followerMetadata, followerHeader, "")
+
+				require.Equal(t, rootKey, coldKey)
+				require.Equal(t, coldKey, followerKey)
+				require.EqualValues(t, accB.ID, cold.AccountID)
+				require.Greater(t, cold.Gen, int64(1), "unverified cold inbound SID must not establish gen=1 passthrough")
+				require.NotEqual(t, switched.VersionToken, cold.VersionToken)
+				require.NotEqual(t, switched.SessionID, cold.SessionID)
+				require.NotEqual(t, sid, cold.SessionID)
+				require.Equal(t, cold.SessionID, coldWire.sid)
+				require.NotContains(t, coldWire.metadata, sid)
+				require.Equal(t, cold.VersionToken, follower.VersionToken)
+				require.Equal(t, cold.SessionID, followerWire.sid)
+				require.NotContains(t, followerWire.metadata, sid)
+				wireMu.Lock()
+				totalCalls := calls
+				wireMu.Unlock()
+				require.Equal(t, 4, totalCalls)
+			})
+		}
+	}
+
+	// Control: genuine opaque metadata.user_id (no session headers, not structured Claude metadata)
+	// remains cleanly distinct under uid_raw: and preserves gen=1 passthrough on cold single-turn,
+	// while still rotating to gen=2 on account switch A -> B.
+	t.Run("genuine_opaque_user_id_remains_distinct", func(t *testing.T) {
+		accB := newHandlerOAuthAccount(9963, group.ID, 2, strings.Repeat("cc", 32), "r5-opaque-B")
+		opaqueID := "custom-opaque-user-" + uuid.NewString()
+		var (
+			wireMu sync.Mutex
+			wire   wireIdentity
+		)
+		upstream := r3UpstreamHook(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			wireMu.Lock()
+			wire = wireIdentity{
+				metadata: gjson.GetBytes(body, "metadata.user_id").String(),
+				sid:      req.Header.Get("X-Claude-Code-Session-Id"),
+			}
+			wireMu.Unlock()
+			return makeHandlerResp(http.StatusOK, `{"id":"msg_r5_opaque","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`), nil
+		})
+		hA := buildHandlerR4WithCache(t, group, accA, nil, repository.NewIdentityCache(rdbClient), &handlerR4MPTSettingRepo{}, upstream)
+		hB := buildHandlerR4WithCache(t, group, accB, nil, repository.NewIdentityCache(rdbClient), &handlerR4MPTSettingRepo{}, upstream)
+
+		body := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":64,"metadata":{"user_id":%q},"messages":%s}`, opaqueID, single)
+		c1, rec1 := makeR2HandlerGinContext(group, messagesPath, body, apiKey)
+		c1.Request.Header.Del("X-Claude-Code-Session-Id")
+		key := service.ExtractRawOAuthSessionIdentity(c1, []byte(body), nil).ClientSessionKey
+		require.Equal(t, fmt.Sprintf("ak:%d|uid_raw:%s", apiKey, opaqueID), key)
+
+		hA.Messages(c1)
+		require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+		obs1, err := actor.ObserveOutboundSession(ctx, key)
+		require.NoError(t, err)
+		require.NotNil(t, obs1)
+		require.EqualValues(t, 1, obs1.Gen)
+		wireMu.Lock()
+		w1 := wire
+		wireMu.Unlock()
+		require.Equal(t, opaqueID, w1.metadata, "genuine opaque user_id should stay intact on cold gen=1 passthrough")
+
+		// Switching to Account B still rotates to gen=2 and rewrites metadata.user_id
+		c2, rec2 := makeR2HandlerGinContext(group, messagesPath, body, apiKey)
+		c2.Request.Header.Del("X-Claude-Code-Session-Id")
+		hB.Messages(c2)
+		require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+		obs2, err := actor.ObserveOutboundSession(ctx, key)
+		require.NoError(t, err)
+		require.NotNil(t, obs2)
+		require.EqualValues(t, accB.ID, obs2.AccountID)
+		require.EqualValues(t, 2, obs2.Gen)
+		wireMu.Lock()
+		w2 := wire
+		wireMu.Unlock()
+		require.Equal(t, obs2.SessionID, w2.sid)
+		require.NotContains(t, w2.metadata, opaqueID)
+	})
+}
+
 func runHandlerR4RepeatedMessageStartSuite(t *testing.T, rdbAdmin, rdbClient *redis.Client) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -1950,4 +2173,31 @@ func TestHandler_R4_RealRedisSocket_RetryBuildBarrierACLEvalDenialColdMPTAndRepe
 			})
 		}
 	})
+}
+
+func TestHandler_R5_Miniredis_ColdPassthroughAllShapes(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdbAdmin := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	rdbClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() {
+		_ = rdbAdmin.Close()
+		_ = rdbClient.Close()
+	})
+	runHandlerR5ColdPassthroughAllShapesSuite(t, rdbAdmin, rdbClient)
+}
+
+func TestHandler_R5_RealRedisSocket_ColdPassthroughAllShapes(t *testing.T) {
+	socket := os.Getenv("PR5_R2_REDIS_SOCKET")
+	if socket == "" {
+		t.Skip("PR5_R2_REDIS_SOCKET not set; skipping real Redis socket verification")
+	}
+	rdbAdmin := redis.NewClient(&redis.Options{Network: "unix", Addr: socket})
+	rdbClient := redis.NewClient(&redis.Options{Network: "unix", Addr: socket})
+	t.Cleanup(func() {
+		_ = rdbAdmin.Close()
+		_ = rdbClient.Close()
+	})
+	require.NoError(t, rdbAdmin.Ping(context.Background()).Err())
+	require.NoError(t, rdbClient.Ping(context.Background()).Err())
+	runHandlerR5ColdPassthroughAllShapesSuite(t, rdbAdmin, rdbClient)
 }

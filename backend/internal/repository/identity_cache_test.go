@@ -1054,33 +1054,30 @@ func runOutboundSessionR4Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 		deepNested := strings.Repeat("[", 70) + "1" + strings.Repeat("]", 70)
 
 		malformedCases := []struct {
-			name        string
-			raw         string
-			skipGoCheck bool
+			name string
+			raw  string
 		}{
-			{"unknown_nan", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":NaN}`, false},
-			{"unknown_nested_infinity", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":{"nested":[Infinity]}}`, false},
-			{"unknown_neg_infinity", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":-Infinity}`, false},
-			{"unknown_leading_zero", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":01}`, false},
-			{"unknown_neg_leading_zero", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":-01}`, false},
-			{"unknown_plus_sign", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":+1}`, false},
-			{"unknown_trailing_dot", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":1.}`, false},
-			{"unknown_leading_dot", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":.5}`, false},
-			{"unknown_incomplete_exp", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":1e+}`, false},
-			{"trailing_comma_object", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token",}`, false},
-			{"trailing_comma_array", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":[1,]}`, false},
-			{"unescaped_control_char", "{\"account_id\":\"101\",\"session_id\":\"old-sid\",\"gen\":\"1\",\"version_token\":\"old-token\",\"extra\":\"a\nb\"}", false},
-			{"invalid_escape_seq", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":"\x20"}`, false},
-			{"trailing_garbage", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token"}{}`, false},
-			{"excessive_nesting_depth", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":` + deepNested + `}`, true},
+			{"unknown_nan", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":NaN}`},
+			{"unknown_nested_infinity", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":{"nested":[Infinity]}}`},
+			{"unknown_neg_infinity", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":-Infinity}`},
+			{"unknown_leading_zero", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":01}`},
+			{"unknown_neg_leading_zero", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":-01}`},
+			{"unknown_plus_sign", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":+1}`},
+			{"unknown_trailing_dot", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":1.}`},
+			{"unknown_leading_dot", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":.5}`},
+			{"unknown_incomplete_exp", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":1e+}`},
+			{"trailing_comma_object", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token",}`},
+			{"trailing_comma_array", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":[1,]}`},
+			{"unescaped_control_char", "{\"account_id\":\"101\",\"session_id\":\"old-sid\",\"gen\":\"1\",\"version_token\":\"old-token\",\"extra\":\"a\nb\"}"},
+			{"invalid_escape_seq", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":"\x20"}`},
+			{"trailing_garbage", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token"}{}`},
+			{"excessive_nesting_depth", `{"account_id":"101","session_id":"old-sid","gen":"1","version_token":"old-token","extra":` + deepNested + `}`},
 		}
 
 		for _, tc := range malformedCases {
 			t.Run(tc.name, func(t *testing.T) {
-				if !tc.skipGoCheck {
-					var decoded service.OutboundSessionBinding
-					require.Error(t, json.Unmarshal([]byte(tc.raw), &decoded), "Go json.Unmarshal must reject %s", tc.name)
-				}
+				var rejectedDecoded service.OutboundSessionBinding
+				require.Error(t, json.Unmarshal([]byte(tc.raw), &rejectedDecoded), "Go json.Unmarshal must reject %s", tc.name)
 				scope := t.Name()
 				key := outboundSessionKey(scope)
 
@@ -1122,6 +1119,131 @@ func runOutboundSessionR4Suite(t *testing.T, rdbA, rdbB *redis.Client) {
 	})
 }
 
+func runOutboundSessionR5JSONParitySuite(t *testing.T, rdbWriter, rdbReader *redis.Client) {
+	t.Helper()
+	ctx := context.Background()
+	cache := NewIdentityCache(rdbReader)
+	const canonical = `{"account_id":"101","session_id":"old-sid","gen":"7","version_token":"old-token"}`
+	extra := func(value string) string {
+		return canonical[:len(canonical)-1] + `,"extra":` + value + `}`
+	}
+	nested := func(arrays int) string {
+		return strings.Repeat("[", arrays) + "0" + strings.Repeat("]", arrays)
+	}
+
+	cases := []struct {
+		name   string
+		raw    string
+		wantOK bool
+	}{
+		{"nan", extra("NaN"), false},
+		{"nested_infinity", extra(`{"values":[Infinity]}`), false},
+		{"negative_infinity", extra("-Infinity"), false},
+		{"leading_zero", extra("01"), false},
+		{"leading_plus", extra("+1"), false},
+		{"bare_decimal", extra(".5"), false},
+		{"no_fraction_digits", extra("5."), false},
+		{"no_exponent_digits", extra("5e-"), false},
+		{"object_trailing_comma", extra(`{"n":1,}`), false},
+		{"array_trailing_comma", extra("[1,]"), false},
+		{"top_trailing_comma", canonical[:len(canonical)-1] + ",}", false},
+		{"unescaped_control", extra("\"a\x01b\""), false},
+		{"unescaped_tab", extra("\"a\tb\""), false},
+		{"invalid_escape", extra(`"a\vb"`), false},
+		{"invalid_hex_escape", extra(`"\u12x4"`), false},
+		{"broken_literal_boundary", extra("truex"), false},
+		{"trailing_token", canonical + ` null`, false},
+		{"truncated_json", canonical[:len(canonical)-1], false},
+		{"nbsp_sid", strings.Replace(canonical, "old-sid", `old\u00a0sid`, 1), false},
+		{"fractional_gen", strings.Replace(canonical, `"7"`, "1.5", 1), false},
+		{"rounded_fractional_gen", strings.Replace(canonical, `"7"`, "1.00000000000000001", 1), false},
+		{"unsafe_numeric_account", strings.Replace(canonical, `"101"`, "9007199254740992", 1), false},
+		{"out_of_range_gen", strings.Replace(canonical, `"7"`, `"9223372036854775808"`, 1), false},
+		{"null_gen", strings.Replace(canonical, `"7"`, "null", 1), false},
+		{"wide_int64", `{"account_id":"9223372036854775807","gen":"9223372036854775806","session_id":"old-sid","version_token":"old-token","prev_account_id":"9223372036854775806","prev_gen":"9223372036854775805","prev_version_token":"prior-token"}`, true},
+		{"escaped_key_and_last_duplicate_wins", `{"account_id":0,"acc\u006funt_id":"101","session_id":"first","session_id":"old-sid","gen":"7","version_token":"old-token"}`, true},
+		{"escaped_session_and_extension", strings.Replace(extra(`{"z":"\u0001\n\t\"\\\/","n":[-0,0.1,1e+5],"v":[true,false,null]}`), "old-sid", `old\u002dsid`, 1), true},
+		{"rfc_whitespace", " \r\n\t" + canonical + "\r \t\n", true},
+		{"depth_63_containers", extra(nested(62)), true},
+		{"depth_64_containers", extra(nested(63)), true},
+		{"depth_65_containers", extra(nested(64)), false},
+		{"depth_64_object_with_scalar", extra(strings.Repeat("[", 62) + `{"k":"v"}` + strings.Repeat("]", 62)), true},
+		{"depth_65_object_inside_64", extra(strings.Repeat("[", 63) + `{}` + strings.Repeat("]", 63)), false},
+		{"unpaired_surrogate_in_extension_value", extra(`"\ud800"`), false},
+		{"unpaired_surrogate_in_extension_key", extra(`{"\udfff":true}`), false},
+		{"high_surrogate_followed_by_non_low", extra(`"\ud800\u0041"`), false},
+		{"high_surrogate_followed_by_high", extra(`"\ud800\ud800"`), false},
+		{"valid_surrogate_pair_in_extension_value", extra(`"\ud83d\ude00"`), true},
+		{"valid_surrogate_pair_in_extension_key", extra(`{"\ud83d\ude00":true}`), true},
+		{"case_mismatched_canonical_key", `{"ACCOUNT_ID":"101","session_id":"old-sid","gen":"7","version_token":"old-token"}`, false},
+		{"huge_exponent_in_extension", extra("1e500"), true},
+		{"invalid_raw_utf8_ff", extra("\"\xff\""), false},
+		{"invalid_raw_utf8_overlong", extra("\"\xc0\xaf\""), false},
+		{"invalid_raw_utf8_surrogate", extra("\"\xed\xa0\x80\""), false},
+		{"invalid_raw_utf8_above_max", extra("\"\xf4\x90\x80\x80\""), false},
+		{"valid_raw_utf8_multibyte", extra("\"你好😀\""), true},
+		{"duplicate_canonical_last_invalid", `{"account_id":"101","account_id":0,"session_id":"old-sid","gen":"7","version_token":"old-token"}`, false},
+		{"empty_version_token", strings.Replace(canonical, `"old-token"`, `""`, 1), false},
+	}
+
+	for _, tc := range cases {
+		t.Run("R5_JSONParity/"+tc.name, func(t *testing.T) {
+			scope := t.Name()
+			key := outboundSessionKey(scope)
+
+			var goBinding service.OutboundSessionBinding
+			goErr := json.Unmarshal([]byte(tc.raw), &goBinding)
+			require.Equal(t, tc.wantOK, goErr == nil, "Go json.Unmarshal mismatch for %s: err=%v", tc.name, goErr)
+
+			require.NoError(t, rdbWriter.Set(ctx, key, tc.raw, 30*time.Second).Err())
+			before, err := rdbWriter.PTTL(ctx, key).Result()
+			require.NoError(t, err)
+
+			observed, err := cache.GetOutboundSessionBinding(ctx, scope)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantOK, observed != nil, "Go/Redis Lua observer parity mismatch for %s", tc.name)
+			after, err := rdbWriter.PTTL(ctx, key).Result()
+			require.NoError(t, err)
+			require.LessOrEqual(t, after, before)
+			require.Equal(t, tc.raw, rdbWriter.Get(ctx, key).Val(), "observation must not rewrite or renew")
+
+			account := int64(101)
+			opts := service.OutboundSessionResolveOptions{ExpectedAbsent: true}
+			if tc.wantOK {
+				account = goBinding.AccountID
+				require.Equal(t, goBinding, *observed)
+				opts = service.OutboundSessionResolveOptions{
+					ExpectedAccountID:    observed.AccountID,
+					ExpectedGen:          observed.Gen,
+					ExpectedVersionToken: observed.VersionToken,
+				}
+			}
+
+			resolved, err := cache.ResolveAndBindOutboundSession(ctx, scope, account, "new-cold-sid", "new-rotated-sid", opts, 3*time.Minute)
+			require.NoError(t, err)
+			require.NotNil(t, resolved)
+
+			current, err := rdbWriter.Get(ctx, key).Result()
+			require.NoError(t, err)
+			var currentBinding service.OutboundSessionBinding
+			require.NoError(t, json.Unmarshal([]byte(current), &currentBinding))
+
+			if tc.wantOK {
+				require.Equal(t, tc.raw, current, "valid record must renew in place without rewriting")
+				require.Equal(t, goBinding.SessionID, resolved.SessionID)
+				require.Equal(t, goBinding.VersionToken, resolved.VersionToken)
+				require.False(t, resolved.AccountSwitched)
+			} else {
+				require.NotEqual(t, tc.raw, current, "rejected record must be replaced, never EXPIREd in place")
+				require.Equal(t, "new-rotated-sid", resolved.SessionID)
+				require.True(t, resolved.AccountSwitched)
+				require.Equal(t, resolved.VersionToken, currentBinding.VersionToken)
+				require.NotContains(t, current, `"old-sid"`)
+			}
+		})
+	}
+}
+
 func TestIdentityCache_R2_3_And_R2_4_Miniredis(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rdbA := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -1133,6 +1255,7 @@ func TestIdentityCache_R2_3_And_R2_4_Miniredis(t *testing.T) {
 	runOutboundSessionR2Suite(t, rdbA, rdbB)
 	runOutboundSessionR3Suite(t, rdbA, rdbB)
 	runOutboundSessionR4Suite(t, rdbA, rdbB)
+	runOutboundSessionR5JSONParitySuite(t, rdbA, rdbB)
 }
 
 func TestIdentityCache_R2_3_And_R2_4_RealRedisSocket(t *testing.T) {
@@ -1150,4 +1273,5 @@ func TestIdentityCache_R2_3_And_R2_4_RealRedisSocket(t *testing.T) {
 	runOutboundSessionR2Suite(t, rdbA, rdbB)
 	runOutboundSessionR3Suite(t, rdbA, rdbB)
 	runOutboundSessionR4Suite(t, rdbA, rdbB)
+	runOutboundSessionR5JSONParitySuite(t, rdbA, rdbB)
 }

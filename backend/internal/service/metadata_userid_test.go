@@ -63,12 +63,62 @@ func TestParseMetadataUserID_InvalidInputs(t *testing.T) {
 		{"JSON missing device_id", `{"account_uuid":"","session_id":"c72554f2-1234-5678-abcd-123456789abc"}`},
 		{"JSON missing session_id", `{"device_id":"d61f76d0aabbccdd00112233445566778899aabbccddeeff0011223344556677","account_uuid":""}`},
 		{"JSON empty device_id", `{"device_id":"","account_uuid":"","session_id":"c72554f2-1234-5678-abcd-123456789abc"}`},
+		{"JSON whitespace device_id", `{"device_id":"   ","account_uuid":"","session_id":"c72554f2-1234-5678-abcd-123456789abc"}`},
 		{"JSON empty session_id", `{"device_id":"d61f76d0aabbccdd00112233445566778899aabbccddeeff0011223344556677","account_uuid":"","session_id":""}`},
+		{"JSON whitespace session_id", `{"device_id":"d61f76d0aabbccdd00112233445566778899aabbccddeeff0011223344556677","account_uuid":"","session_id":"  "}`},
 		{"legacy format short hex", "user_a1b2c3d4_account__session_123e4567-e89b-12d3-a456-426614174000"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Nil(t, ParseMetadataUserID(tt.raw), "should return nil for: %s", tt.raw)
+		})
+	}
+}
+
+func TestParseStructuredMetadataSession(t *testing.T) {
+	const sid = "c72554f2-1234-5678-abcd-123456789abc"
+
+	structuredCases := []struct {
+		name    string
+		raw     string
+		wantSID string
+		wantAcc string
+	}{
+		{"json_missing_device", `{"account_uuid":"","session_id":"` + sid + `"}`, sid, ""},
+		{"json_session_only", `{"session_id":"` + sid + `"}`, sid, ""},
+		{"json_empty_device_with_acc", `{"device_id":"","account_uuid":"acc-1","session_id":"` + sid + `"}`, sid, "acc-1"},
+		{"json_escaped_session_key", `{"account_uuid":"","ses\u0073ion_id":"` + sid + `"}`, sid, ""},
+		{"legacy_short_device", "user_a1b2c3d4_account__session_" + sid, sid, ""},
+		{"legacy_empty_device", "user__account_acc-2_session_" + sid, sid, "acc-2"},
+		{"legacy_leading_account", "_account__session_" + sid, sid, ""},
+		{"legacy_session_suffix", "_session_" + sid, sid, ""},
+		{"legacy_bare_session_uuid", "session_" + sid, sid, ""},
+	}
+	for _, tc := range structuredCases {
+		t.Run("structured/"+tc.name, func(t *testing.T) {
+			require.Nil(t, ParseMetadataUserID(tc.raw), "partial structured metadata must not satisfy strict ParseMetadataUserID")
+			got := ParseStructuredMetadataSession(tc.raw)
+			require.NotNil(t, got)
+			require.Equal(t, tc.wantSID, got.SessionID)
+			require.Equal(t, tc.wantAcc, got.AccountUUID)
+		})
+	}
+
+	opaqueCases := []string{
+		"",
+		"   ",
+		"custom-opaque-user-42",
+		"user-fixed",
+		"tenant-a:user-99",
+		"alice_session_1",
+		`{"user":"opaque-42"}`,
+		`{"account_uuid":"","session_id":"   "}`,
+		`{"account_uuid":"","session_id":12345}`,
+		`{"broken":`,
+	}
+	for _, raw := range opaqueCases {
+		t.Run("opaque/"+raw, func(t *testing.T) {
+			require.Nil(t, ParseStructuredMetadataSession(raw), "genuine opaque or non-session user_id must return nil: %q", raw)
 		})
 	}
 }
