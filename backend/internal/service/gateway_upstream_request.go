@@ -156,10 +156,15 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		}
 	}
 
-	// 跨号切换附带体卫生：清除入站/出站 body 中残留的 diagnostics.previous_message_id，
-	// 防止把旧账号返回的 msg_... 带给新账号。
-	if tokenType == "oauth" && isClaudeOAuthAccountSwitched(ctx, c, attemptSession) {
-		body = clearPreviousMessageIDInBody(body)
+	// 校验 diagnostics.previous_message_id 归属（R2-5）：
+	// 仅当明确验证该 msg_id 属于当前账号时才允许转发；归属其他账号、未知/缓存丢失或切号时一律清理，
+	// 防止跨请求跟随者（如切号后的 count_tokens / 并发 messages）把旧账号的 msg_... 泄漏给新账号。
+	if tokenType == "oauth" {
+		if prev := gjson.GetBytes(body, "diagnostics.previous_message_id"); prev.Exists() && prev.Type != gjson.Null {
+			if prev.Type != gjson.String || !s.isPreviousMessageIDAllowedForAccount(ctx, c, account, attemptSession, prev.String()) {
+				body = clearPreviousMessageIDInBody(body)
+			}
+		}
 	}
 
 	if tokenType == "oauth" {
@@ -332,10 +337,13 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", attemptSession.OutboundSession)
 	}
 
-	// 跨号切换附带头部卫生：清除客户端透传的 X-Claude-Code-Prev-Message-Id，
-	// 防止把旧账号返回的 msg_... 带给新账号。
-	if tokenType == "oauth" && isClaudeOAuthAccountSwitched(ctx, c, attemptSession) {
-		deleteHeaderAllForms(req.Header, "X-Claude-Code-Prev-Message-Id")
+	// 头部 X-Claude-Code-Prev-Message-Id 归属校验（R2-5）：仅允许经验证归属当前账号的 msg_id 透传。
+	if tokenType == "oauth" {
+		if prevHdr := strings.TrimSpace(getHeaderRaw(req.Header, "X-Claude-Code-Prev-Message-Id")); prevHdr != "" {
+			if !s.isPreviousMessageIDAllowedForAccount(ctx, c, account, attemptSession, prevHdr) {
+				deleteHeaderAllForms(req.Header, "X-Claude-Code-Prev-Message-Id")
+			}
+		}
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。

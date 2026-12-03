@@ -202,6 +202,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
+		// 选路前冻结原始会话标识（含 previous_response_id 链反查）并观察当前共享绑定代次（R2-3 / R2-6）。
+		h.gatewayService.ObserveClaudeOAuthSessionBinding(requestCtx, c, body, parsedReq)
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(requestCtx, apiKey.GroupID, sessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
 			if failoverClientGone(c) {
@@ -362,10 +364,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		if err != nil {
-			if errors.Is(err, service.ErrOutboundSessionUnavailable) {
-				if !c.Writer.Written() {
-					h.responsesErrorResponse(c, http.StatusServiceUnavailable, "server_error", "Session binding store unavailable, please retry")
-				}
+			if service.IsOutboundSessionRetryableError(err) {
+				h.handleOutboundSessionError(c, reqLog, account.ID, err, EndpointResponses, streamStarted)
 				return
 			}
 			var failoverErr *service.UpstreamFailoverError

@@ -35,7 +35,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	}()
 	// 在任何 body 改写之前冻结原始会话标识与 SessionContext（复用同一可信 IP 策略），
 	// 确保与 /v1/messages 算出字节级一致的键。
-	freezeRawOAuthSessionIdentity(c, origParsedBody, parsed)
+	s.freezeRawOAuthSessionIdentityWithService(ctx, c, origParsedBody, parsed, false)
 	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
 	// 返回 nil 避免 handler 层记录为错误，也不设置 ops 上游错误上下文。
 	// 凭据只能走其他协议的 OAuth 账号同理，且必须在取 token、建请求之前拦下。
@@ -185,8 +185,12 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	// 构建上游请求
 	upstreamReq, wireBody, err := s.buildCountTokensRequest(ctx, c, account, body, token, tokenType, reqModel, shouldMimicClaudeCode)
 	if err != nil {
-		if errors.Is(err, ErrOutboundSessionUnavailable) {
-			s.countTokensError(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry")
+		if IsOutboundSessionRetryableError(err) {
+			msg := "Session binding store unavailable, please retry"
+			if errors.Is(err, ErrOutboundSessionConflict) {
+				msg = "Session binding state changed concurrently, please retry"
+			}
+			s.countTokensError(c, http.StatusServiceUnavailable, "service_unavailable", msg)
 			return err
 		}
 		s.countTokensError(c, http.StatusInternalServerError, "api_error", "Failed to build request")
@@ -624,8 +628,14 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		}
 	}
 
-	if tokenType == "oauth" && isClaudeOAuthAccountSwitched(ctx, c, ctAttemptSession) {
-		body = clearPreviousMessageIDInBody(body)
+	// 校验 diagnostics.previous_message_id 归属（R2-5）：
+	// 仅当明确验证该 msg_id 属于当前账号时才允许转发，否则一律清理，防止跨请求跟随者泄漏上一账号诊断 ID。
+	if tokenType == "oauth" {
+		if prev := gjson.GetBytes(body, "diagnostics.previous_message_id"); prev.Exists() && prev.Type != gjson.Null {
+			if prev.Type != gjson.String || !s.isPreviousMessageIDAllowedForAccount(ctx, c, account, ctAttemptSession, prev.String()) {
+				body = clearPreviousMessageIDInBody(body)
+			}
+		}
 	}
 
 	if tokenType == "oauth" {
@@ -737,9 +747,13 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", ctAttemptSession.OutboundSession)
 	}
 
-	// 跨号切换附带头部卫生：清除客户端透传的 X-Claude-Code-Prev-Message-Id。
-	if tokenType == "oauth" && isClaudeOAuthAccountSwitched(ctx, c, ctAttemptSession) {
-		deleteHeaderAllForms(req.Header, "X-Claude-Code-Prev-Message-Id")
+	// 头部 previous_message_id 归属校验（R2-5）：归属不匹配或未知时一律清除。
+	if tokenType == "oauth" {
+		if prevHdr := strings.TrimSpace(getHeaderRaw(req.Header, "X-Claude-Code-Prev-Message-Id")); prevHdr != "" {
+			if !s.isPreviousMessageIDAllowedForAccount(ctx, c, account, ctAttemptSession, prevHdr) {
+				deleteHeaderAllForms(req.Header, "X-Claude-Code-Prev-Message-Id")
+			}
+		}
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）

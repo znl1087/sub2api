@@ -21,9 +21,12 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -31,18 +34,22 @@ import (
 var handlerTestUUIDv4Re = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 type handlerTestIdentityCache struct {
-	mu              sync.Mutex
-	fingerprints    map[int64]*service.Fingerprint
-	maskedSessions  map[int64]string
-	sessionBindings map[string]*service.OutboundSessionBinding
-	sessionErr      error
+	mu               sync.Mutex
+	fingerprints     map[int64]*service.Fingerprint
+	maskedSessions   map[int64]string
+	sessionBindings  map[string]*service.OutboundSessionBinding
+	messageOwners    map[string]int64
+	responsesAnchors map[string]string
+	sessionErr       error
 }
 
 func newHandlerTestIdentityCache() *handlerTestIdentityCache {
 	return &handlerTestIdentityCache{
-		fingerprints:    make(map[int64]*service.Fingerprint),
-		maskedSessions:  make(map[int64]string),
-		sessionBindings: make(map[string]*service.OutboundSessionBinding),
+		fingerprints:     make(map[int64]*service.Fingerprint),
+		maskedSessions:   make(map[int64]string),
+		sessionBindings:  make(map[string]*service.OutboundSessionBinding),
+		messageOwners:    make(map[string]int64),
+		responsesAnchors: make(map[string]string),
 	}
 }
 
@@ -78,13 +85,23 @@ func (c *handlerTestIdentityCache) SetMaskedSessionID(_ context.Context, account
 	return nil
 }
 
+func (c *handlerTestIdentityCache) GetOutboundSessionBinding(_ context.Context, sessionKey string) (*service.OutboundSessionBinding, error) {
+	c.mu.Lock()
+	err := c.sessionErr
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return service.GetOutboundSessionBindingInMemory(&c.mu, c.sessionBindings, sessionKey), nil
+}
+
 func (c *handlerTestIdentityCache) ResolveAndBindOutboundSession(
 	_ context.Context,
 	sessionKey string,
 	accountID int64,
 	initialUUID string,
 	rotatedUUID string,
-	forceRotate bool,
+	opts service.OutboundSessionResolveOptions,
 	_ time.Duration,
 ) (*service.OutboundSessionResolution, error) {
 	c.mu.Lock()
@@ -93,7 +110,41 @@ func (c *handlerTestIdentityCache) ResolveAndBindOutboundSession(
 	if err != nil {
 		return nil, err
 	}
-	return service.ResolveAndBindOutboundSessionInMemory(&c.mu, c.sessionBindings, sessionKey, accountID, initialUUID, rotatedUUID, forceRotate), nil
+	return service.ResolveAndBindOutboundSessionInMemory(&c.mu, c.sessionBindings, sessionKey, accountID, initialUUID, rotatedUUID, opts)
+}
+
+func (c *handlerTestIdentityCache) SetOutboundMessageAccount(_ context.Context, messageKey string, accountID int64, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.messageOwners == nil {
+		c.messageOwners = make(map[string]int64)
+	}
+	c.messageOwners[messageKey] = accountID
+	return nil
+}
+
+func (c *handlerTestIdentityCache) GetOutboundMessageAccount(_ context.Context, messageKey string) (int64, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	accID, ok := c.messageOwners[messageKey]
+	return accID, ok, nil
+}
+
+func (c *handlerTestIdentityCache) SetResponsesSessionAnchor(_ context.Context, anchorKey string, rootSessionKey string, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.responsesAnchors == nil {
+		c.responsesAnchors = make(map[string]string)
+	}
+	c.responsesAnchors[anchorKey] = rootSessionKey
+	return nil
+}
+
+func (c *handlerTestIdentityCache) GetResponsesSessionAnchor(_ context.Context, anchorKey string) (string, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	val, ok := c.responsesAnchors[anchorKey]
+	return val, ok, nil
 }
 
 type handlerTestSchedulerCache struct {
@@ -656,4 +707,440 @@ func TestHandler_B7_RedisSessionOutageReturns503ZeroUpstreamCalls(t *testing.T) 
 			require.Empty(t, upstream.requests, "Redis outage must fail closed before reaching upstream")
 		})
 	}
+}
+
+// ============================================================================
+// R2-1 (Handler E2E) · Queue SSE Heartbeat -> Outbound Session Failure Emits Protocol Terminal Error
+// ============================================================================
+
+type r2TrackingRateLimitRepo struct {
+	handlerTestRateLimitAccountRepo
+	mutations atomic.Int32
+}
+
+func (r *r2TrackingRateLimitRepo) SetError(_ context.Context, _ int64, _ string) error {
+	r.mutations.Add(1)
+	return nil
+}
+
+func (r *r2TrackingRateLimitRepo) SetTempUnschedulable(_ context.Context, _ int64, _ time.Time, _ string) error {
+	r.mutations.Add(1)
+	return nil
+}
+
+type r2CountingConcurrencyCache struct {
+	fakeConcurrencyCache
+	accountIn  atomic.Int32
+	accountOut atomic.Int32
+	userIn     atomic.Int32
+	userOut    atomic.Int32
+}
+
+func (f *r2CountingConcurrencyCache) AcquireAccountSlot(context.Context, int64, int, string) (bool, error) {
+	f.accountIn.Add(1)
+	return true, nil
+}
+
+func (f *r2CountingConcurrencyCache) ReleaseAccountSlot(context.Context, int64, string) error {
+	f.accountOut.Add(1)
+	return nil
+}
+
+func (f *r2CountingConcurrencyCache) AcquireUserSlot(context.Context, int64, int, string) (bool, error) {
+	f.userIn.Add(1)
+	return true, nil
+}
+
+func (f *r2CountingConcurrencyCache) ReleaseUserSlot(context.Context, int64, string) error {
+	f.userOut.Add(1)
+	return nil
+}
+
+type r2DelayedUserSlotCache struct {
+	r2CountingConcurrencyCache
+	firstAttempted atomic.Bool
+}
+
+func (f *r2DelayedUserSlotCache) AcquireUserSlot(ctx context.Context, id int64, cap int, key string) (bool, error) {
+	if !f.firstAttempted.Swap(true) {
+		return false, nil
+	}
+	return f.r2CountingConcurrencyCache.AcquireUserSlot(ctx, id, cap, key)
+}
+
+func buildR2TestGatewayHandler(
+	t *testing.T,
+	group *service.Group,
+	sched *handlerTestSchedulerCache,
+	idCache *handlerTestIdentityCache,
+	upstream *handlerTestUpstream,
+	sessionLimits service.SessionLimitCache,
+	usageRepo *handlerTestUsageLogRepo,
+	userSlotCache service.ConcurrencyCache,
+	pingInterval time.Duration,
+) (*GatewayHandler, *r2CountingConcurrencyCache, *r2TrackingRateLimitRepo) {
+	t.Helper()
+	cfg := &config.Config{
+		RunMode: config.RunModeSimple,
+		Gateway: config.GatewayConfig{
+			MaxLineSize:        10 * 1024 * 1024,
+			MaxAccountSwitches: 3,
+		},
+	}
+	rateRepo := &r2TrackingRateLimitRepo{handlerTestRateLimitAccountRepo: handlerTestRateLimitAccountRepo{sched: sched}}
+	rateLimitSvc := service.NewRateLimitService(rateRepo, nil, cfg, nil, nil)
+	acctConcCache := &r2CountingConcurrencyCache{}
+	acctConcSvc := service.NewConcurrencyService(acctConcCache)
+	userConcSvc := acctConcSvc
+	if userSlotCache != nil {
+		userConcSvc = service.NewConcurrencyService(userSlotCache)
+	}
+	billingSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billingSvc.Stop)
+	settingSvc := service.NewSettingService(&handlerTestSettingRepo{}, cfg)
+
+	gw := service.NewGatewayService(
+		rateRepo,
+		&groupMapRepo{fakeGroupRepo: &fakeGroupRepo{}, groups: map[int64]*service.Group{group.ID: group}},
+		usageRepo,
+		nil, nil, nil, nil, nil,
+		cfg,
+		service.NewSchedulerSnapshotService(sched, nil, nil, nil, nil),
+		acctConcSvc,
+		nil,
+		rateLimitSvc,
+		billingSvc,
+		service.NewIdentityService(idCache),
+		upstream,
+		&service.DeferredService{},
+		nil,
+		sessionLimits,
+		nil, nil,
+		settingSvc,
+		nil, nil, nil, nil, nil, nil, nil,
+	)
+
+	return &GatewayHandler{
+		gatewayService:      gw,
+		concurrencyHelper:   NewConcurrencyHelper(userConcSvc, SSEPingFormatClaude, pingInterval),
+		billingCacheService: billingSvc,
+		cfg:                 cfg,
+		maxAccountSwitches:  3,
+	}, acctConcCache, rateRepo
+}
+
+func makeR2HandlerGinContext(group *service.Group, path, body string, apiKeyID int64) (*gin.Context, *httptest.ResponseRecorder) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	ctx := context.WithValue(context.Background(), ctxkey.Group, group)
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "claude-cli/2.1.332 (external, cli)")
+	req.Header.Set("X-Claude-Code-Session-Id", "aba24242-1111-4222-8333-444444444444")
+	c.Request = req
+	gid := group.ID
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+		ID: apiKeyID, UserID: 210, GroupID: &gid, Group: group, Status: service.StatusActive,
+		User: &service.User{ID: 210, Concurrency: 10, Balance: 100},
+	})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 210, Concurrency: 10})
+	return c, rec
+}
+
+func TestHandler_R2_1_QueueHeartbeatThenSessionStoreErrorEmitsProtocolTerminalEvent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	endpoints := []struct {
+		name string
+		path string
+		body string
+		call func(*GatewayHandler, *gin.Context)
+	}{
+		{
+			name: "messages",
+			path: "/v1/messages",
+			body: `{"model":"claude-opus-5-5","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"heartbeat test"}]}`,
+			call: (*GatewayHandler).Messages,
+		},
+		{
+			name: "chat_completions",
+			path: "/v1/chat/completions",
+			body: `{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"heartbeat test"}]}`,
+			call: (*GatewayHandler).ChatCompletions,
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			body: `{"model":"claude-opus-5-5","stream":true,"input":"heartbeat test"}`,
+			call: (*GatewayHandler).Responses,
+		},
+	}
+
+	errCases := []struct {
+		name string
+		err  error
+	}{
+		{"store_unavailable", errors.New("redis connection refused")},
+		{"cas_conflict", service.ErrOutboundSessionConflict},
+	}
+
+	for _, ep := range endpoints {
+		for _, ec := range errCases {
+			t.Run(ep.name+"_"+ec.name, func(t *testing.T) {
+				group := &service.Group{ID: 9800, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+				acc := newHandlerOAuthAccount(9801, group.ID, 1, strings.Repeat("8a", 32), "r21-a")
+				idCache := newHandlerTestIdentityCache()
+				idCache.sessionErr = ec.err
+				upstream := &handlerTestUpstream{}
+				usageRepo := &handlerTestUsageLogRepo{}
+				pendingUserCache := &r2DelayedUserSlotCache{}
+
+				h, acctConc, rateRepo := buildR2TestGatewayHandler(
+					t, group, newHandlerTestSchedulerCache(acc), idCache, upstream, nil, usageRepo, pendingUserCache, 3*time.Millisecond,
+				)
+				c, rec := makeR2HandlerGinContext(group, ep.path, ep.body, 9820)
+				ep.call(h, c)
+
+				require.Equal(t, http.StatusOK, rec.Code, "queue ping committed HTTP 200")
+				require.True(t, rec.Flushed, "queue ping must flush response")
+				rawBody := rec.Body.String()
+				require.Contains(t, rawBody, string(SSEPingFormatClaude), "queue ping heartbeat must be present")
+				afterHeartbeats := strings.TrimSpace(strings.ReplaceAll(rawBody, string(SSEPingFormatClaude), ""))
+				require.NotEmpty(t, afterHeartbeats, "must emit protocol terminal error frame after heartbeats instead of silent EOF")
+
+				switch ep.name {
+				case "messages":
+					require.Contains(t, afterHeartbeats, "event: error\n")
+					_, payload, found := strings.Cut(afterHeartbeats, "data: ")
+					require.True(t, found)
+					require.Equal(t, "error", gjson.Get(payload, "type").String())
+					require.Equal(t, "service_unavailable", gjson.Get(payload, "error.type").String())
+				case "chat_completions":
+					require.Contains(t, afterHeartbeats, "event: error\n")
+					require.NotContains(t, afterHeartbeats, "[DONE]", "error stream must not emit [DONE]")
+					_, payload, found := strings.Cut(afterHeartbeats, "data: ")
+					require.True(t, found)
+					require.Equal(t, "service_unavailable", gjson.Get(payload, "error.type").String())
+				case "responses":
+					require.Contains(t, afterHeartbeats, "event: response.failed\n")
+					_, payload, found := strings.Cut(afterHeartbeats, "data: ")
+					require.True(t, found)
+					require.Equal(t, "response.failed", gjson.Get(payload, "type").String())
+					require.Equal(t, "failed", gjson.Get(payload, "response.status").String())
+					require.Equal(t, "service_unavailable", gjson.Get(payload, "response.error.code").String())
+				}
+
+				require.Empty(t, upstream.accountIDs, "zero upstream calls allowed")
+				require.Zero(t, usageRepo.createCalls.Load())
+				require.Zero(t, rateRepo.mutations.Load(), "must not mark account error or temp-unschedulable")
+				require.Equal(t, int32(1), acctConc.accountIn.Load())
+				require.Equal(t, acctConc.accountIn.Load(), acctConc.accountOut.Load(), "account concurrency slots must balance")
+				require.Equal(t, int32(1), pendingUserCache.userIn.Load())
+				require.Equal(t, pendingUserCache.userIn.Load(), pendingUserCache.userOut.Load(), "user concurrency slots must balance")
+			})
+		}
+	}
+
+	// Verify already-committed semantic stream is NOT corrupted by a duplicate error frame.
+	t.Run("already_committed_semantic_stream_not_appended", func(t *testing.T) {
+		group := &service.Group{ID: 9810, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+		c, rec := makeR2HandlerGinContext(group, "/v1/messages", `{}`, 9821)
+		h := &GatewayHandler{}
+		_, _ = fmt.Fprint(c.Writer, "event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
+		before := rec.Body.String()
+		h.handleOutboundSessionError(c, nil, 1, service.ErrOutboundSessionUnavailable, EndpointMessages, true)
+		require.Equal(t, before, rec.Body.String(), "semantic stream must not receive extra error frame")
+	})
+}
+
+// ============================================================================
+// R2-2 (Handler E2E) · CountTokens Must NEVER Delete Pre-Registered Active Messages Session Slot
+// ============================================================================
+
+func TestHandler_R2_2_CountTokensNeverDeletesActiveMessagesSessionSlot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const sid = "aba24242-1111-4222-8333-444444444444"
+	uid := service.FormatMetadataUserID(strings.Repeat("7d", 32), "", sid, "2.1.332")
+	body := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":64,"metadata":{"user_id":%q},"messages":[{"role":"user","content":"count tokens preserve slot"}]}`, uid)
+
+	for _, tc := range []struct {
+		name       string
+		responses  []*http.Response
+		wantStatus int
+		wantAccs   []int64
+	}{
+		{
+			name: "failover_A_503_to_B_200_preserves_A_session",
+			responses: []*http.Response{
+				makeHandlerResp(http.StatusServiceUnavailable, `{"type":"error","error":{"type":"overloaded_error","message":"temp A"}}`),
+				makeHandlerResp(http.StatusOK, `{"input_tokens":88}`),
+			},
+			wantStatus: http.StatusOK,
+			wantAccs:   []int64{9901, 9902},
+		},
+		{
+			name: "all_accounts_fail_preserves_A_session",
+			responses: []*http.Response{
+				makeHandlerResp(http.StatusServiceUnavailable, `{"type":"error","error":{"type":"overloaded_error","message":"temp A"}}`),
+				makeHandlerResp(http.StatusServiceUnavailable, `{"type":"error","error":{"type":"overloaded_error","message":"temp B"}}`),
+				makeHandlerResp(http.StatusServiceUnavailable, `{"type":"error","error":{"type":"overloaded_error","message":"temp A2"}}`),
+				makeHandlerResp(http.StatusServiceUnavailable, `{"type":"error","error":{"type":"overloaded_error","message":"temp B2"}}`),
+			},
+			wantStatus: http.StatusServiceUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = rdb.Close() })
+			limits := repository.NewSessionLimitCache(rdb, 5)
+
+			group := &service.Group{ID: 9900, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+			accA := newHandlerOAuthAccount(9901, group.ID, 1, strings.Repeat("9a", 32), "r22-a")
+			accA.Extra["max_sessions"] = 1
+			accB := newHandlerOAuthAccount(9902, group.ID, 2, strings.Repeat("9b", 32), "r22-b")
+			accB.Extra["max_sessions"] = 1
+
+			// Pre-register active messages session on Account A using real SessionLimitCache!
+			allowed, err := limits.RegisterSession(context.Background(), accA.ID, sid, 1, 5*time.Minute)
+			require.NoError(t, err)
+			require.True(t, allowed)
+
+			upstream := &handlerTestUpstream{responses: tc.responses}
+			usageRepo := &handlerTestUsageLogRepo{}
+			h, acctConc, _ := buildR2TestGatewayHandler(
+				t, group, newHandlerTestSchedulerCache(accA, accB), newHandlerTestIdentityCache(), upstream, limits, usageRepo, nil, 0,
+			)
+
+			c, rec := makeR2HandlerGinContext(group, "/v1/messages/count_tokens", body, 9920)
+			h.CountTokens(c)
+
+			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			if len(tc.wantAccs) > 0 {
+				require.Equal(t, tc.wantAccs, upstream.accountIDs)
+			}
+			active, err := limits.IsSessionActive(context.Background(), accA.ID, sid)
+			require.NoError(t, err)
+			require.True(t, active, "count_tokens must NEVER ZREM pre-existing active messages session on Account A")
+			require.Zero(t, acctConc.accountIn.Load())
+			require.Zero(t, acctConc.accountOut.Load())
+			require.Zero(t, usageRepo.createCalls.Load())
+		})
+	}
+}
+
+// ============================================================================
+// R2-3 (Handler E2E) · Delayed A Request Observing A/gen1 Rejected After B/gen2 Commits
+// ============================================================================
+
+type r2BlockingAccountSlotCache struct {
+	r2CountingConcurrencyCache
+	blockOnce atomic.Bool
+	entered   chan struct{}
+	release   chan struct{}
+}
+
+func (f *r2BlockingAccountSlotCache) AcquireAccountSlot(ctx context.Context, id int64, cap int, key string) (bool, error) {
+	if f.blockOnce.CompareAndSwap(true, false) {
+		close(f.entered)
+		<-f.release
+	}
+	return f.r2CountingConcurrencyCache.AcquireAccountSlot(ctx, id, cap, key)
+}
+
+func TestHandler_R2_3_DelayedARequestRejectedAfterBCommits(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	group := &service.Group{ID: 9950, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+	accA := newHandlerOAuthAccount(9951, group.ID, 1, strings.Repeat("aa", 32), "r23-h-a")
+	accB := newHandlerOAuthAccount(9952, group.ID, 2, strings.Repeat("bb", 32), "r23-h-b")
+
+	sharedCache := newHandlerTestIdentityCache()
+	upstreamA := &handlerTestUpstream{}
+	upstreamB := &handlerTestUpstream{}
+	usageRepo := &handlerTestUsageLogRepo{}
+
+	// Handler 1 routes to Account A (with an optional barrier inside account slot acquire after ObserveClaudeOAuthSessionBinding)
+	blockingSlot := &r2BlockingAccountSlotCache{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	cfg := &config.Config{
+		RunMode: config.RunModeSimple,
+		Gateway: config.GatewayConfig{MaxLineSize: 10 * 1024 * 1024, MaxAccountSwitches: 3},
+	}
+	schedA := newHandlerTestSchedulerCache(accA)
+	rateRepoA := &r2TrackingRateLimitRepo{handlerTestRateLimitAccountRepo: handlerTestRateLimitAccountRepo{sched: schedA}}
+	concA := service.NewConcurrencyService(blockingSlot)
+	billingA := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billingA.Stop)
+	gwA := service.NewGatewayService(
+		rateRepoA,
+		&groupMapRepo{fakeGroupRepo: &fakeGroupRepo{}, groups: map[int64]*service.Group{group.ID: group}},
+		usageRepo,
+		nil, nil, nil, nil, nil,
+		cfg,
+		service.NewSchedulerSnapshotService(schedA, nil, nil, nil, nil),
+		concA, nil,
+		service.NewRateLimitService(rateRepoA, nil, cfg, nil, nil),
+		billingA,
+		service.NewIdentityService(sharedCache),
+		upstreamA,
+		&service.DeferredService{},
+		nil, nil, nil, nil,
+		service.NewSettingService(&handlerTestSettingRepo{}, cfg),
+		nil, nil, nil, nil, nil, nil, nil,
+	)
+	hA := &GatewayHandler{
+		gatewayService:      gwA,
+		concurrencyHelper:   NewConcurrencyHelper(concA, SSEPingFormatClaude, 0),
+		billingCacheService: billingA,
+		cfg:                 cfg,
+		maxAccountSwitches:  3,
+	}
+
+	// Handler 2 routes to Account B sharing the exact same IdentityCache
+	hB, _, _ := buildR2TestGatewayHandler(t, group, newHandlerTestSchedulerCache(accB), sharedCache, upstreamB, nil, usageRepo, nil, 0)
+
+	reqBody := `{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"cas test"}]}`
+
+	// 1. Seed A/gen1 via Handler A
+	cSeed, recSeed := makeR2HandlerGinContext(group, "/v1/messages", reqBody, 9960)
+	hA.Messages(cSeed)
+	require.Equal(t, http.StatusOK, recSeed.Code, recSeed.Body.String())
+	require.Len(t, upstreamA.accountIDs, 1)
+
+	// 2. Start delayed request on Handler A (observes A/gen1 before routing, then blocks on account slot acquire)
+	blockingSlot.blockOnce.Store(true)
+	cDelayed, recDelayed := makeR2HandlerGinContext(group, "/v1/messages", reqBody, 9960)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		hA.Messages(cDelayed)
+	}()
+	<-blockingSlot.entered
+
+	// 3. While delayed A is paused, Handler B observes A/gen1 and commits B/gen2!
+	cB, recB := makeR2HandlerGinContext(group, "/v1/messages", reqBody, 9960)
+	hB.Messages(cB)
+	require.Equal(t, http.StatusOK, recB.Code, recB.Body.String())
+	require.Len(t, upstreamB.accountIDs, 1)
+
+	// 4. Release delayed A -> MUST fail with 503 conflict, ZERO extra upstream calls on A, and shared binding stays B/gen2!
+	close(blockingSlot.release)
+	wg.Wait()
+	require.Equal(t, http.StatusServiceUnavailable, recDelayed.Code, recDelayed.Body.String())
+	require.Len(t, upstreamA.accountIDs, 1, "delayed A must be rejected before calling upstream")
+	require.Zero(t, rateRepoA.mutations.Load())
+	require.Equal(t, blockingSlot.accountIn.Load(), blockingSlot.accountOut.Load())
+	require.Equal(t, blockingSlot.userIn.Load(), blockingSlot.userOut.Load())
+
+	// Confirm shared store still holds B/gen2
+	bObs, err := service.NewIdentityService(sharedCache).ObserveOutboundSession(context.Background(), "ak:9960|sess:aba24242-1111-4222-8333-444444444444")
+	require.NoError(t, err)
+	require.NotNil(t, bObs)
+	require.Equal(t, accB.ID, bObs.AccountID)
+	require.Equal(t, int64(2), bObs.Gen)
 }

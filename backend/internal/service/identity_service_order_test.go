@@ -11,9 +11,11 @@ import (
 )
 
 type identityCacheStub struct {
-	mu              sync.Mutex
-	maskedSessionID string
-	sessionBindings map[string]*OutboundSessionBinding
+	mu               sync.Mutex
+	maskedSessionID  string
+	sessionBindings  map[string]*OutboundSessionBinding
+	messageOwners    map[string]int64
+	responsesAnchors map[string]string
 }
 
 func (s *identityCacheStub) GetFingerprint(_ context.Context, _ int64) (*Fingerprint, error) {
@@ -29,13 +31,18 @@ func (s *identityCacheStub) SetMaskedSessionID(_ context.Context, _ int64, sessi
 	s.maskedSessionID = sessionID
 	return nil
 }
+func (s *identityCacheStub) GetOutboundSessionBinding(_ context.Context, sessionKey string) (*OutboundSessionBinding, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return GetOutboundSessionBindingInMemory(nil, s.sessionBindings, sessionKey), nil
+}
 func (s *identityCacheStub) ResolveAndBindOutboundSession(
 	_ context.Context,
 	sessionKey string,
 	accountID int64,
 	initialUUID string,
 	rotatedUUID string,
-	forceRotate bool,
+	opts OutboundSessionResolveOptions,
 	_ time.Duration,
 ) (*OutboundSessionResolution, error) {
 	s.mu.Lock()
@@ -43,7 +50,37 @@ func (s *identityCacheStub) ResolveAndBindOutboundSession(
 	if s.sessionBindings == nil {
 		s.sessionBindings = make(map[string]*OutboundSessionBinding)
 	}
-	return ResolveAndBindOutboundSessionInMemory(nil, s.sessionBindings, sessionKey, accountID, initialUUID, rotatedUUID, forceRotate), nil
+	return ResolveAndBindOutboundSessionInMemory(nil, s.sessionBindings, sessionKey, accountID, initialUUID, rotatedUUID, opts)
+}
+func (s *identityCacheStub) SetOutboundMessageAccount(_ context.Context, messageKey string, accountID int64, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.messageOwners == nil {
+		s.messageOwners = make(map[string]int64)
+	}
+	s.messageOwners[messageKey] = accountID
+	return nil
+}
+func (s *identityCacheStub) GetOutboundMessageAccount(_ context.Context, messageKey string) (int64, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	accID, ok := s.messageOwners[messageKey]
+	return accID, ok, nil
+}
+func (s *identityCacheStub) SetResponsesSessionAnchor(_ context.Context, anchorKey string, rootSessionKey string, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.responsesAnchors == nil {
+		s.responsesAnchors = make(map[string]string)
+	}
+	s.responsesAnchors[anchorKey] = rootSessionKey
+	return nil
+}
+func (s *identityCacheStub) GetResponsesSessionAnchor(_ context.Context, anchorKey string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	val, ok := s.responsesAnchors[anchorKey]
+	return val, ok, nil
 }
 
 func TestIdentityService_RewriteUserID_PreservesTopLevelFieldOrder(t *testing.T) {

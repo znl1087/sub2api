@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude/firstparty"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -25,16 +26,25 @@ const (
 // 之前从原始入站请求冻结提取出的会话标识与上下文，供 messages / count_tokens / chat_completions /
 // responses 四入口与同请求 failover 重试统一复用。
 type claudeOAuthRawSessionIdentity struct {
-	ClientSessionKey string
-	ClientIP         string
-	UserAgent        string
-	APIKeyID         int64
-	HasExplicitKey   bool
+	ClientSessionKey      string
+	ClientIP              string
+	UserAgent             string
+	APIKeyID              int64
+	HasExplicitKey        bool
+	PreviousResponseID    string
+	ResolvedFromPrevResp  bool
+	HasMultiTurnOrHistory bool
+	HasInboundPrevMsgID   bool
+	InboundAccountUUID    string
 }
 
 // claudeOAuthRequestSessionTracker 跨同一次 HTTP 请求内的多次 failover 尝试持久保存，
-// 不被 resetClaudeOAuthAttemptState 清空，用于精确区分「真实换号（A->B）」与「同号重试（B->B）」。
+// 不被 resetClaudeOAuthAttemptState 清空，用于：
+//   - 保存选路/开局阶段观察到的共享绑定版本（ObservedAccountID / ObservedGen），供代次 CAS 校验；
+//   - 精确区分「真实换号（A->B）」与「同号重试（B->B）」并记录本请求已提交的代次。
 type claudeOAuthRequestSessionTracker struct {
+	ObservedAccountID      int64
+	ObservedGen            int64
 	LastAttemptedAccountID int64
 	LastResolvedAccountID  int64
 	LastResolvedSessionID  string
@@ -147,8 +157,8 @@ func isClaudeOAuthAccountSwitched(ctx context.Context, c *gin.Context, attemptSe
 // metadata.user_id 与 X-Claude-Code-Session-Id：
 //   - 默认模式（!enableMPT）：恒为 true；
 //   - 直通模式（enableMPT=true）：首次/同账号未发生过切号（gen<=1 且 !AccountSwitched）时保留原始透传，
-//     一旦发生账号切换（AccountSwitched）或会话已在切号后进入更高代次（Gen>1），强制使用轮换后的新 SID，
-//     严禁把旧账号的原始 SID 带到新账号。
+//     一旦发生账号切换（AccountSwitched）或会话已在切号后/未知归属续聊进入更高代次（Gen>1），
+//     强制使用轮换后的新 SID，严禁把旧账号的原始 SID 带到新账号。
 func mustRewriteClaudeOAuthSessionMetadata(enableMPT bool, attemptSession *claudeOAuthAttemptSessionState) bool {
 	if !enableMPT {
 		return true
@@ -160,7 +170,7 @@ func mustRewriteClaudeOAuthSessionMetadata(enableMPT bool, attemptSession *claud
 }
 
 // clearPreviousMessageIDInBody 清理请求体中残留的 diagnostics.previous_message_id，
-// 防止跨号切换/failover 时将旧账号返回的 msg_... 泄露给新账号。
+// 防止跨号切换/failover 或归属未知时将旧账号返回的 msg_... 泄露给新账号。
 func clearPreviousMessageIDInBody(body []byte) []byte {
 	if len(body) == 0 {
 		return body
@@ -175,17 +185,102 @@ func clearPreviousMessageIDInBody(body []byte) []byte {
 	return body
 }
 
+func isResponsesRequestContext(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	p := strings.TrimRight(c.FullPath(), "/")
+	if p == "" && c.Request != nil && c.Request.URL != nil {
+		p = strings.TrimRight(c.Request.URL.Path, "/")
+	}
+	if p == "" {
+		return false
+	}
+	return strings.HasSuffix(p, "/responses") || strings.Contains(p, "/responses/")
+}
+
+// detectRawInboundHistoryAndDiag 从原始未改写请求体与请求头中识别是否存在多轮历史、
+// assistant 轮次、previous_response_id 或入站 previous_message_id（供 R2-5 直通模式绑定丢失保护使用）。
+func detectRawInboundHistoryAndDiag(c *gin.Context, rawBody []byte) (hasMultiTurnOrHistory bool, hasInboundPrevMsgID bool) {
+	if c != nil && c.Request != nil {
+		if strings.TrimSpace(getHeaderRaw(c.Request.Header, "X-Claude-Code-Prev-Message-Id")) != "" {
+			hasInboundPrevMsgID = true
+		}
+	}
+	if len(rawBody) == 0 {
+		return hasMultiTurnOrHistory, hasInboundPrevMsgID
+	}
+	if prev := gjson.GetBytes(rawBody, "diagnostics.previous_message_id"); prev.Exists() && prev.Type != gjson.Null {
+		if prev.Type != gjson.String || strings.TrimSpace(prev.String()) != "" {
+			hasInboundPrevMsgID = true
+		}
+	}
+	if strings.TrimSpace(gjson.GetBytes(rawBody, "previous_response_id").String()) != "" {
+		hasMultiTurnOrHistory = true
+	}
+	if msgs := gjson.GetBytes(rawBody, "messages"); msgs.Exists() && msgs.IsArray() {
+		arr := msgs.Array()
+		if len(arr) > 1 {
+			hasMultiTurnOrHistory = true
+		}
+		for _, m := range arr {
+			if strings.EqualFold(strings.TrimSpace(m.Get("role").String()), "assistant") {
+				hasMultiTurnOrHistory = true
+				break
+			}
+		}
+	}
+	if input := gjson.GetBytes(rawBody, "input"); input.Exists() && input.IsArray() {
+		arr := input.Array()
+		if len(arr) > 1 {
+			hasMultiTurnOrHistory = true
+		}
+		for _, item := range arr {
+			if strings.EqualFold(strings.TrimSpace(item.Get("role").String()), "assistant") {
+				hasMultiTurnOrHistory = true
+				break
+			}
+		}
+	}
+	return hasMultiTurnOrHistory, hasInboundPrevMsgID
+}
+
+// isEligibleForColdStartPassthrough 判断直通模式（enable_metadata_passthrough=true）在共享缓存未命中时
+// 是否允许建立新的 gen=1 已验证直通绑定：
+// 仅允许全新单轮对话（无历史 assistant 轮次、len(messages)<=1、不带 previous_message_id、
+// 且不带与当前账号不匹配的 account_uuid）；其余续聊/未知归属请求一律视为不可盲目透传（R2-5）。
+func isEligibleForColdStartPassthrough(rawIdent *claudeOAuthRawSessionIdentity, account *Account) bool {
+	if rawIdent == nil {
+		return false
+	}
+	if rawIdent.HasMultiTurnOrHistory || rawIdent.HasInboundPrevMsgID {
+		return false
+	}
+	if rawIdent.InboundAccountUUID != "" {
+		accountUUID := ""
+		if account != nil {
+			accountUUID = strings.TrimSpace(account.GetExtraString("account_uuid"))
+		}
+		if rawIdent.InboundAccountUUID != accountUUID {
+			return false
+		}
+	}
+	return true
+}
+
 // ExtractRawOAuthSessionIdentity 从原始未改写、未协议转换的入站请求统一提取会话标识与上下文。
 //
 // 严格优先级（所有显式键均带 `ak:<api_key_id>|` 租户隔离前缀）：
 //  1. 标准 body.metadata.user_id 解析出的合法 SessionID（ParseMetadataUserID 成功且 SessionID 非空）；
 //  2. 显式入站 HTTP 头 X-Claude-Code-Session-Id（与优先级 1 共用 "sess:" 命名空间，
 //     保证同一会话的 /v1/messages 与 /v1/messages/count_tokens 算出字节级一致的键）；
-//  3. OpenAI / Responses 显式会话锚点：显式会话头（session_id / x-session-id / conversation_id）
-//     或 body 中的 prompt_cache_key / conversation(.id) / previous_response_id；
-//  4. 非标准 metadata.user_id（普通字符串用户 ID，如 "user-fixed"）—— 显式 header SID 优先于此；
+//  3. OpenAI / Responses 显式对话锚点：显式会话头（session_id / x-session-id / conversation_id）
+//     或 body 中的显式 conversation(.id)；
+//     注意：共享前缀提示 prompt_cache_key 不作为唯一对话会话键（避免合并不同对话，R2-6）；
+//     仅提供 previous_response_id 时记录 PreviousResponseID 交由共享缓存按 apiKeyScope 反查 rootSessionKey；
+//  4. 非标准 metadata.user_id（普通字符串用户 ID，如 "user-fixed"）—— 显式 header/conversation 优先于此；
 //  5. ①~④ 均不存在时返回空键（按请求隔离，每次分配独立一次性随机 UUID v4，
-//     严禁靠 IP + UA + 首条文本("hello") 或纯图片空文本合并不同独立对话）。
+//     严禁靠 IP + UA + 首条文本("hello")、纯图片空文本或共享 prompt_cache_key 合并不同独立对话）。
 func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *ParsedRequest) *claudeOAuthRawSessionIdentity {
 	apiKeyID := getAPIKeyIDFromContext(c)
 	if apiKeyID == 0 && parsed != nil && parsed.SessionContext != nil {
@@ -206,10 +301,13 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 		userAgent = c.GetHeader("User-Agent")
 	}
 
+	hasMultiTurn, hasPrevMsg := detectRawInboundHistoryAndDiag(c, rawBody)
 	ident := &claudeOAuthRawSessionIdentity{
-		ClientIP:  clientIP,
-		UserAgent: userAgent,
-		APIKeyID:  apiKeyID,
+		ClientIP:              clientIP,
+		UserAgent:             userAgent,
+		APIKeyID:              apiKeyID,
+		HasMultiTurnOrHistory: hasMultiTurn,
+		HasInboundPrevMsgID:   hasPrevMsg,
 	}
 
 	scope := "ak:" + strconv.FormatInt(apiKeyID, 10) + "|"
@@ -231,10 +329,13 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 
 	// ① 标准 metadata.user_id 解析出的合法 SessionID
 	if rawUserID != "" {
-		if parsedUID := ParseMetadataUserID(rawUserID); parsedUID != nil && strings.TrimSpace(parsedUID.SessionID) != "" {
-			ident.ClientSessionKey = scope + "sess:" + strings.TrimSpace(parsedUID.SessionID)
-			ident.HasExplicitKey = true
-			return ident
+		if parsedUID := ParseMetadataUserID(rawUserID); parsedUID != nil {
+			ident.InboundAccountUUID = strings.TrimSpace(parsedUID.AccountUUID)
+			if strings.TrimSpace(parsedUID.SessionID) != "" {
+				ident.ClientSessionKey = scope + "sess:" + strings.TrimSpace(parsedUID.SessionID)
+				ident.HasExplicitKey = true
+				return ident
+			}
 		}
 	}
 
@@ -245,18 +346,14 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 		return ident
 	}
 
-	// ③ OpenAI / Responses 显式会话锚点（显式会话头 / prompt_cache_key / conversation / previous_response_id）
+	// ③ OpenAI / Responses 显式对话锚点：显式会话头 > 显式 conversation(.id) > previous_response_id 链
+	// 严格禁止用共享 prompt_cache_key 覆盖显式 conversation 或合并不同独立对话（R2-6）。
 	if headerSID := ExtractClientSessionID(c); headerSID != "" {
 		ident.ClientSessionKey = scope + "sess:" + headerSID
 		ident.HasExplicitKey = true
 		return ident
 	}
 	if len(rawBody) > 0 {
-		if pck := sanitizeSessionID(gjson.GetBytes(rawBody, "prompt_cache_key").String()); pck != "" {
-			ident.ClientSessionKey = scope + "anchor:pck:" + pck
-			ident.HasExplicitKey = true
-			return ident
-		}
 		if conv := gjson.GetBytes(rawBody, "conversation"); conv.Exists() && conv.Type != gjson.Null {
 			var convID string
 			if conv.Type == gjson.String {
@@ -271,8 +368,8 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 			}
 		}
 		if prevResp := sanitizeSessionID(gjson.GetBytes(rawBody, "previous_response_id").String()); prevResp != "" {
-			ident.ClientSessionKey = scope + "anchor:prev_resp:" + prevResp
-			ident.HasExplicitKey = true
+			// 仅记录 previous_response_id，由 freezeRawOAuthSessionIdentityWithService 按 apiKeyScope 反查 rootSessionKey。
+			ident.PreviousResponseID = prevResp
 			return ident
 		}
 	}
@@ -284,7 +381,7 @@ func ExtractRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Pars
 		return ident
 	}
 
-	// ⑤ 无任何显式会话标识：返回空键，按请求隔离（每次独立随机 UUID v4，禁止用 IP+UA+首条文本合流）。
+	// ⑤ 无任何显式会话标识：返回空键，按请求隔离（每次独立随机 UUID v4，禁止用 IP+UA+首条文本或共享 prompt_cache_key 合流）。
 	return ident
 }
 
@@ -303,13 +400,212 @@ func freezeRawOAuthSessionIdentity(c *gin.Context, rawBody []byte, parsed *Parse
 	return ident
 }
 
+// freezeRawOAuthSessionIdentityWithService 在提取并冻结原始会话标识的同时解析 Responses
+// previous_response_id -> rootSessionKey 映射（强校验 API Key 范围），并为无显式对话 ID 的
+// Responses 首轮分配独立随机 rootSessionKey，以便后续轮次通过 previous_response_id 续链（R2-6）。
+func (s *GatewayService) freezeRawOAuthSessionIdentityWithService(
+	ctx context.Context,
+	c *gin.Context,
+	rawBody []byte,
+	parsed *ParsedRequest,
+	isResponses bool,
+) *claudeOAuthRawSessionIdentity {
+	if c != nil {
+		if frozen := claudeOAuthRawSessionIdentityFrom(c); frozen != nil {
+			return frozen
+		}
+	}
+	ident := ExtractRawOAuthSessionIdentity(c, rawBody, parsed)
+	scope := "ak:" + strconv.FormatInt(ident.APIKeyID, 10) + "|"
+
+	if ident.ClientSessionKey == "" && ident.PreviousResponseID != "" {
+		if s != nil && s.identityService != nil {
+			if rootKey, ok, err := s.identityService.LookupResponsesSessionAnchor(ctx, ident.APIKeyID, ident.PreviousResponseID); err == nil && ok && rootKey != "" {
+				// 强校验 API Key 范围前缀，防止跨 API Key 串链
+				if strings.HasPrefix(rootKey, scope) {
+					ident.ClientSessionKey = rootKey
+					ident.HasExplicitKey = true
+					ident.ResolvedFromPrevResp = true
+				}
+			}
+		}
+		// 未命中或跨 Key：按孤立新根会话处理（分配独立随机根键，本轮输出 response_id 将挂到该根键供后续续聊）。
+		if ident.ClientSessionKey == "" {
+			ident.ClientSessionKey = scope + "anchor:resp_chain:" + generateRandomUUID()
+		}
+	} else if ident.ClientSessionKey == "" && (isResponses || isResponsesRequestContext(c)) {
+		// Responses 无显式会话 ID 的首轮：分配独立随机根键（每条独立请求互不合并），
+		// 使本轮产出的 response_id 可被下一轮 previous_response_id 无缝映射回同一会话与同一 UUID。
+		ident.ClientSessionKey = scope + "anchor:resp_chain:" + generateRandomUUID()
+	}
+
+	if c != nil {
+		c.Set(claudeOAuthRawSessionIdentityKey, ident)
+	}
+	return ident
+}
+
+// ObserveClaudeOAuthSessionBinding 在 handler 选路/开局阶段冻结原始会话标识并观察当前共享绑定版本
+// （expectedAccountID / expectedGen），供后续原子 ResolveAndBindOutboundSession 执行代次 CAS（R2-3）。
+func (s *GatewayService) ObserveClaudeOAuthSessionBinding(
+	ctx context.Context,
+	c *gin.Context,
+	rawBody []byte,
+	parsed *ParsedRequest,
+) {
+	if s == nil || c == nil {
+		return
+	}
+	ident := s.freezeRawOAuthSessionIdentityWithService(ctx, c, rawBody, parsed, isResponsesRequestContext(c))
+	if ident == nil || ident.ClientSessionKey == "" || s.identityService == nil {
+		return
+	}
+	tracker := getOrCreateClaudeOAuthRequestSessionTracker(c)
+	if tracker == nil || tracker.LastResolvedGen > 0 {
+		// 已进入同请求 failover 重试阶段：沿用本请求上次实际解析提交的代次，不再覆盖观察值。
+		return
+	}
+	binding, err := s.identityService.ObserveOutboundSession(ctx, ident.ClientSessionKey)
+	if err != nil || binding == nil {
+		// 缓存未命中或 Redis 故障时不阻塞选路（Redis 故障将在 OAuth 转发阶段严格 fail-closed 返回 503）。
+		return
+	}
+	tracker.ObservedAccountID = binding.AccountID
+	tracker.ObservedGen = binding.Gen
+}
+
+// recordClaudeOAuthAssistantMessageOwner 记录 Anthropic OAuth 上游响应产出的 assistant msg_... 归属账号（R2-5）。
+func (s *GatewayService) recordClaudeOAuthAssistantMessageOwner(ctx context.Context, c *gin.Context, account *Account, msgID string) {
+	if s == nil || s.identityService == nil || account == nil || !account.IsOAuth() || account.ID <= 0 {
+		return
+	}
+	msgID = strings.TrimSpace(msgID)
+	if !firstparty.IsMessageID(msgID) {
+		return
+	}
+	apiKeyID := getAPIKeyIDFromContext(c)
+	if apiKeyID == 0 {
+		if ident := claudeOAuthRawSessionIdentityFrom(c); ident != nil {
+			apiKeyID = ident.APIKeyID
+		}
+	}
+	s.identityService.RecordOutboundMessageOwner(ctx, apiKeyID, msgID, account.ID)
+}
+
+// isPreviousMessageIDAllowedForAccount 校验入站或历史中的 previous_message_id 是否明确归属当前 OAuth 账号（R2-5）。
+// 绝不依赖单次 AccountSwitched 布尔值：只要发生过切号、或归属记录属于其他账号、或归属未知/缓存丢失，
+// 一律返回 false，由调用方从头/体清理并设置 SuppressPreviousMessageID=true。
+func (s *GatewayService) isPreviousMessageIDAllowedForAccount(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	attemptSession *claudeOAuthAttemptSessionState,
+	msgID string,
+) bool {
+	if account == nil || !account.IsOAuth() {
+		return true
+	}
+	msgID = strings.TrimSpace(msgID)
+	if !firstparty.IsMessageID(msgID) {
+		return false
+	}
+	if isClaudeOAuthAccountSwitched(ctx, c, attemptSession) {
+		return false
+	}
+	if s == nil || s.identityService == nil {
+		return true
+	}
+	apiKeyID := getAPIKeyIDFromContext(c)
+	if apiKeyID == 0 {
+		if ident := claudeOAuthRawSessionIdentityFrom(c); ident != nil {
+			apiKeyID = ident.APIKeyID
+		}
+	}
+	ownerAccountID, found, err := s.identityService.GetOutboundMessageOwner(ctx, apiKeyID, msgID)
+	if err != nil || !found {
+		return false
+	}
+	return ownerAccountID == account.ID
+}
+
+// recordClaudeOAuthAssistantMessageOwnerFromContext 从当前尝试态提取 OAuth 账号 ID 并记录 assistant msg_... 归属（R2-5）。
+func (s *GatewayService) recordClaudeOAuthAssistantMessageOwnerFromContext(c *gin.Context, msgID string) {
+	if s == nil || s.identityService == nil || c == nil {
+		return
+	}
+	state := claudeOAuthAttemptSessionFrom(c)
+	if state == nil || state.AccountID <= 0 {
+		return
+	}
+	msgID = strings.TrimSpace(msgID)
+	if !firstparty.IsMessageID(msgID) {
+		return
+	}
+	ctx := context.Background()
+	if c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	apiKeyID := getAPIKeyIDFromContext(c)
+	if apiKeyID == 0 {
+		if ident := claudeOAuthRawSessionIdentityFrom(c); ident != nil {
+			apiKeyID = ident.APIKeyID
+		}
+	}
+	s.identityService.RecordOutboundMessageOwner(ctx, apiKeyID, msgID, state.AccountID)
+}
+
+// recordClaudeOAuthResponsesAnchorFromContext 从当前尝试态记录 Responses 响应 ID 到根会话键的映射（R2-6）。
+func (s *GatewayService) recordClaudeOAuthResponsesAnchorFromContext(c *gin.Context, responseID string) {
+	if s == nil || s.identityService == nil || c == nil {
+		return
+	}
+	state := claudeOAuthAttemptSessionFrom(c)
+	if state == nil || state.AccountID <= 0 {
+		return
+	}
+	responseID = sanitizeSessionID(responseID)
+	if responseID == "" {
+		return
+	}
+	ident := claudeOAuthRawSessionIdentityFrom(c)
+	if ident == nil || ident.ClientSessionKey == "" {
+		return
+	}
+	ctx := context.Background()
+	if c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	s.identityService.RecordResponsesSessionAnchor(ctx, ident.APIKeyID, responseID, ident.ClientSessionKey)
+}
+
+// recordClaudeOAuthResponsesAnchor 在 Responses 转发产出 response_id 后将其映射到本轮根会话键，
+// 供下一轮携带 previous_response_id 时按同一 API Key 范围无缝续链（R2-6）。
+func (s *GatewayService) recordClaudeOAuthResponsesAnchor(ctx context.Context, c *gin.Context, account *Account, responseID string) {
+	if s == nil || s.identityService == nil || account == nil || !account.IsOAuth() {
+		return
+	}
+	responseID = sanitizeSessionID(responseID)
+	if responseID == "" {
+		return
+	}
+	ident := claudeOAuthRawSessionIdentityFrom(c)
+	if ident == nil || ident.ClientSessionKey == "" {
+		return
+	}
+	s.identityService.RecordResponsesSessionAnchor(ctx, ident.APIKeyID, responseID, ident.ClientSessionKey)
+}
+
 // deriveClaudeOAuthClientSessionKey 返回当前请求的原始客户端会话键（若已冻结则直接复用）。
 func deriveClaudeOAuthClientSessionKey(c *gin.Context, body []byte, parsed *ParsedRequest) string {
 	return freezeRawOAuthSessionIdentity(c, body, parsed).ClientSessionKey
 }
 
-// resolveClaudeOAuthAttemptSession 为当前账号尝试原子解析（或同号复用）出站 session_id、代次与切号状态。
-// 当共享绑定存储（Redis）不可用时返回 ErrOutboundSessionUnavailable（fail-closed）。
+// resolveClaudeOAuthAttemptSession 为当前账号尝试原子解析出站 session_id、代次与切号状态。
+//   - 所有带共享键的尝试（含 B->B 同号重试）均必须经过共享存储的原子代次 CAS 校验，严禁本地捷径绕过；
+//   - 迟到请求试图覆盖已生效的新账号绑定、或同号重试期望的代次已被外部推进时返回 ErrOutboundSessionConflict；
+//   - 共享绑定存储（Redis）不可用时返回 ErrOutboundSessionUnavailable（fail-closed）；
+//   - 直通模式（enable_metadata_passthrough=true）下非全新单轮请求遭遇缓存未命中时传入 InitialGen=2，
+//     强制生成全新随机 UUID v4 并进入已轮换非直通态，绝不恢复旧元数据/旧 SID（R2-5）。
 func (s *GatewayService) resolveClaudeOAuthAttemptSession(
 	ctx context.Context,
 	c *gin.Context,
@@ -324,7 +620,7 @@ func (s *GatewayService) resolveClaudeOAuthAttemptSession(
 		return existing, nil
 	}
 
-	rawIdent := freezeRawOAuthSessionIdentity(c, body, parsed)
+	rawIdent := s.freezeRawOAuthSessionIdentityWithService(ctx, c, body, parsed, isResponsesRequestContext(c))
 	clientSessionKey := rawIdent.ClientSessionKey
 	tracker := getOrCreateClaudeOAuthRequestSessionTracker(c)
 
@@ -333,12 +629,11 @@ func (s *GatewayService) resolveClaudeOAuthAttemptSession(
 		prevAccountID = tracker.LastAttemptedAccountID
 	}
 
-	// 同号重试检测（如 A->B->B 同号重试、503 退避重选同账号、或同尝试 400 签名重试）：
-	// 严禁把历史 SwitchCount 误当成当前换号；直接沿用本次请求在当前账号已解析的出站 UUID，
-	// 并保留已切号语义（若此前发生过 A->B，则 B 的重试仍继续清理 previous_message_id）。
 	isSameAccountRetry := (hasPrevFromCtx && prevAccountID == account.ID) ||
 		(tracker != nil && tracker.LastResolvedAccountID == account.ID && (prevAccountID == 0 || prevAccountID == account.ID))
-	if isSameAccountRetry && tracker != nil && tracker.LastResolvedAccountID == account.ID && tracker.LastResolvedSessionID != "" {
+
+	// 仅对无共享绑定键的匿名请求保留本地同号复用；凡存在共享键的 B->B 重试一律必须走共享存储代次 CAS 校验（R2-3）。
+	if clientSessionKey == "" && isSameAccountRetry && tracker != nil && tracker.LastResolvedAccountID == account.ID && tracker.LastResolvedSessionID != "" {
 		state := &claudeOAuthAttemptSessionState{
 			AccountID:        account.ID,
 			ClientSessionKey: clientSessionKey,
@@ -373,18 +668,49 @@ func (s *GatewayService) resolveClaudeOAuthAttemptSession(
 		}
 	}
 
+	// 计算代次 CAS 期望值（R2-3）：
+	//   - 同请求内已提交过解析（含 B->B 重试与 A->B / A->B->A failover）：携带本请求上次提交的账号与代次；
+	//   - 首次进入解析且选路/开局阶段观察到共享绑定：携带观察到的账号与代次，防止迟到 A 覆盖已生效的 B/gen2。
+	var expectedAccID, expectedGen int64
+	if tracker != nil {
+		if tracker.LastResolvedGen > 0 {
+			expectedAccID = tracker.LastResolvedAccountID
+			expectedGen = tracker.LastResolvedGen
+		} else if tracker.ObservedGen > 0 {
+			expectedAccID = tracker.ObservedAccountID
+			expectedGen = tracker.ObservedGen
+		}
+	}
+
+	// 直通模式绑定失效/冷启动保护（R2-5）：
+	// 若 enable_metadata_passthrough=true 且入站请求不是全新单轮对话，则冷启动时使用 InitialGen=2，
+	// 强制生成新随机 UUID v4 并进入已轮换非直通状态，绝不在绑定过期后盲目恢复旧元数据/旧 SID。
+	enableMPT := false
+	if s != nil && s.settingService != nil {
+		_, enableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
+	}
+	var initialGen int64 = 1
+	if enableMPT && !isEligibleForColdStartPassthrough(rawIdent, account) {
+		initialGen = 2
+	}
+
 	var res OutboundSessionResolution
 	if s != nil && s.identityService != nil {
 		var err error
-		res, err = s.identityService.ResolveOutboundSessionID(ctx, account, clientSessionKey, forceRotate)
+		res, err = s.identityService.ResolveOutboundSessionIDWithOptions(ctx, account, clientSessionKey, OutboundSessionResolveOptions{
+			ForceRotate:       forceRotate,
+			ExpectedAccountID: expectedAccID,
+			ExpectedGen:       expectedGen,
+			InitialGen:        initialGen,
+		})
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		res = OutboundSessionResolution{
 			SessionID:       generateRandomUUID(),
-			Gen:             1,
-			AccountSwitched: sameRequestSwitched,
+			Gen:             initialGen,
+			AccountSwitched: sameRequestSwitched || initialGen > 1,
 		}
 	}
 

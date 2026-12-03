@@ -35,8 +35,8 @@ func (s *GatewayService) ForwardAsChatCompletions(
 ) (*ForwardResult, error) {
 	startTime := time.Now()
 	resetClaudeOAuthAttemptState(c)
-	// 在任何 apicompat 协议转换剥离 metadata.user_id / prompt_cache_key 之前冻结原始入站会话标识。
-	freezeRawOAuthSessionIdentity(c, body, parsed)
+	// 在任何 apicompat 协议转换剥离 metadata.user_id / conversation 之前冻结原始入站会话标识。
+	s.freezeRawOAuthSessionIdentityWithService(ctx, c, body, parsed, false)
 
 	// 1. Parse Chat Completions request
 	var ccReq apicompat.ChatCompletionsRequest
@@ -309,6 +309,9 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		// message_start carries the initial response structure and cache usage
 		if event.Type == "message_start" && event.Message != nil {
 			finalResp = event.Message
+			if event.Message.ID != "" {
+				s.recordClaudeOAuthAssistantMessageOwnerFromContext(c, event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 
@@ -503,6 +506,9 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		}
 		// Also capture usage from message_start (carries cache fields)
 		if event.Type == "message_start" && event.Message != nil {
+			if event.Message.ID != "" {
+				s.recordClaudeOAuthAssistantMessageOwnerFromContext(c, event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 		if stream.clientDisconnected {

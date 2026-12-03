@@ -614,6 +614,9 @@ func TestP0R3b_SameRequestFailoverRotatesSessionIsolatesBodyAndClearsPrevMessage
 			devB := strings.Repeat("bb", 32)
 			accA := newOAuthAccountWithVersion(11, devA, "uuid-a", "2.1.332", nil)
 			accB := newOAuthAccountWithVersion(22, devB, "uuid-b", "2.1.332", nil)
+			// 预登记 msg_stale_from_a 归属账号 A（模拟账号 A 上一轮真实产出），
+			// 使 A 的首轮尝试能通过归属校验，切到账号 B 后因归属不匹配被严格拦截（R2-5）。
+			gw.identityService.RecordOutboundMessageOwner(context.Background(), 77, "msg_stale_from_a", accA.ID)
 
 			rawClientSID := "99999999-1111-4222-8333-444444444444"
 			var rawBody []byte

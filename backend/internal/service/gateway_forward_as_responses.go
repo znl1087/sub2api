@@ -37,8 +37,9 @@ func (s *GatewayService) ForwardAsResponses(
 ) (*ForwardResult, error) {
 	startTime := time.Now()
 	resetClaudeOAuthAttemptState(c)
-	// 在任何 apicompat 协议转换剥离 metadata.user_id / prompt_cache_key / conversation / previous_response_id 之前冻结原始入站会话标识。
-	freezeRawOAuthSessionIdentity(c, body, parsed)
+	// 在任何 apicompat 协议转换剥离 metadata.user_id / conversation / previous_response_id 之前冻结原始入站会话标识，
+	// 并反查 previous_response_id -> rootSessionKey（R2-6）。
+	s.freezeRawOAuthSessionIdentityWithService(ctx, c, body, parsed, true)
 
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
 	if err != nil {
@@ -525,6 +526,9 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		// message_start carries the initial response structure
 		if event.Type == "message_start" && event.Message != nil {
 			finalResp = event.Message
+			if event.Message.ID != "" {
+				s.recordClaudeOAuthAssistantMessageOwnerFromContext(c, event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 
@@ -596,6 +600,9 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	responsesResp.Model = originalModel // Use original model name
+	if responsesResp.ID != "" {
+		s.recordClaudeOAuthResponsesAnchorFromContext(c, responsesResp.ID)
+	}
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -687,6 +694,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	// processEvent handles a single parsed Anthropic SSE event.
+	recordedResponsesAnchor := false
 	processEvent := func(event *apicompat.AnthropicStreamEvent) {
 		if firstChunk {
 			firstChunk = false
@@ -700,6 +708,9 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 		// Also capture usage from message_start
 		if event.Type == "message_start" && event.Message != nil {
+			if event.Message.ID != "" {
+				s.recordClaudeOAuthAssistantMessageOwnerFromContext(c, event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 		if stream.clientDisconnected {
@@ -714,6 +725,10 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 		// Convert to Responses events
 		events := apicompat.AnthropicEventToResponsesEvents(event, state)
+		if !recordedResponsesAnchor && state.ResponseID != "" {
+			s.recordClaudeOAuthResponsesAnchorFromContext(c, state.ResponseID)
+			recordedResponsesAnchor = true
+		}
 		for _, evt := range events {
 			payload, err := json.Marshal(evt)
 			if err != nil {

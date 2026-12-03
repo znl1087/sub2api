@@ -21,24 +21,28 @@ import (
 )
 
 type hardeningIdentityCache struct {
-	mu              sync.Mutex
-	fingerprints    map[int64]*Fingerprint
-	maskedSessions  map[int64]string
-	sessionBindings map[string]*OutboundSessionBinding
-	getErr          error
-	setErr          error
-	sessionGetErr   error
-	sessionSetErr   error
-	setCalls        int
-	setNXCalls      int
-	forceSetNXFalse bool
+	mu               sync.Mutex
+	fingerprints     map[int64]*Fingerprint
+	maskedSessions   map[int64]string
+	sessionBindings  map[string]*OutboundSessionBinding
+	messageOwners    map[string]int64
+	responsesAnchors map[string]string
+	getErr           error
+	setErr           error
+	sessionGetErr    error
+	sessionSetErr    error
+	setCalls         int
+	setNXCalls       int
+	forceSetNXFalse  bool
 }
 
 func newHardeningIdentityCache() *hardeningIdentityCache {
 	return &hardeningIdentityCache{
-		fingerprints:    make(map[int64]*Fingerprint),
-		maskedSessions:  make(map[int64]string),
-		sessionBindings: make(map[string]*OutboundSessionBinding),
+		fingerprints:     make(map[int64]*Fingerprint),
+		maskedSessions:   make(map[int64]string),
+		sessionBindings:  make(map[string]*OutboundSessionBinding),
+		messageOwners:    make(map[string]int64),
+		responsesAnchors: make(map[string]string),
 	}
 }
 
@@ -81,13 +85,22 @@ func (c *hardeningIdentityCache) SetMaskedSessionID(_ context.Context, accountID
 	return nil
 }
 
+func (c *hardeningIdentityCache) GetOutboundSessionBinding(_ context.Context, sessionKey string) (*OutboundSessionBinding, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionGetErr != nil {
+		return nil, c.sessionGetErr
+	}
+	return GetOutboundSessionBindingInMemory(nil, c.sessionBindings, sessionKey), nil
+}
+
 func (c *hardeningIdentityCache) ResolveAndBindOutboundSession(
 	_ context.Context,
 	sessionKey string,
 	accountID int64,
 	initialUUID string,
 	rotatedUUID string,
-	forceRotate bool,
+	opts OutboundSessionResolveOptions,
 	_ time.Duration,
 ) (*OutboundSessionResolution, error) {
 	c.mu.Lock()
@@ -101,7 +114,41 @@ func (c *hardeningIdentityCache) ResolveAndBindOutboundSession(
 	if c.sessionBindings == nil {
 		c.sessionBindings = make(map[string]*OutboundSessionBinding)
 	}
-	return ResolveAndBindOutboundSessionInMemory(nil, c.sessionBindings, sessionKey, accountID, initialUUID, rotatedUUID, forceRotate), nil
+	return ResolveAndBindOutboundSessionInMemory(nil, c.sessionBindings, sessionKey, accountID, initialUUID, rotatedUUID, opts)
+}
+
+func (c *hardeningIdentityCache) SetOutboundMessageAccount(_ context.Context, messageKey string, accountID int64, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.messageOwners == nil {
+		c.messageOwners = make(map[string]int64)
+	}
+	c.messageOwners[messageKey] = accountID
+	return nil
+}
+
+func (c *hardeningIdentityCache) GetOutboundMessageAccount(_ context.Context, messageKey string) (int64, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	accID, ok := c.messageOwners[messageKey]
+	return accID, ok, nil
+}
+
+func (c *hardeningIdentityCache) SetResponsesSessionAnchor(_ context.Context, anchorKey string, rootSessionKey string, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.responsesAnchors == nil {
+		c.responsesAnchors = make(map[string]string)
+	}
+	c.responsesAnchors[anchorKey] = rootSessionKey
+	return nil
+}
+
+func (c *hardeningIdentityCache) GetResponsesSessionAnchor(_ context.Context, anchorKey string) (string, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	val, ok := c.responsesAnchors[anchorKey]
+	return val, ok, nil
 }
 
 type hardeningIdentityNXCache struct {

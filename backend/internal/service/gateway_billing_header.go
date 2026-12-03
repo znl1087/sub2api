@@ -134,14 +134,45 @@ type billingHeaderFieldSegment struct {
 	hasEquals bool
 }
 
-func parseBillingHeaderSegments(text string) ([]billingHeaderFieldSegment, bool) {
+// hasBillingHeaderPrefixBoundary 严格判定文本是否以 "x-anthropic-billing-header:"
+// （允许冒号前存在水平空白）开头，防止普通 system 文本（如 "x-anthropic-billing-header-notes: ..."）
+// 被误判为计费归因块并被误删或改写（N1）。
+func hasBillingHeaderPrefixBoundary(text string) (int, bool) {
 	if !strings.HasPrefix(text, claudeCodeBillingHeaderPrefix) {
+		return -1, false
+	}
+	rest := text[len(claudeCodeBillingHeaderPrefix):]
+	ws := len(rest) - len(strings.TrimLeft(rest, " \t"))
+	if ws >= len(rest) || rest[ws] != ':' {
+		return -1, false
+	}
+	return len(claudeCodeBillingHeaderPrefix) + ws, true
+}
+
+func parseBillingHeaderSegments(text string) ([]billingHeaderFieldSegment, bool) {
+	colonIdx, ok := hasBillingHeaderPrefixBoundary(text)
+	if !ok {
 		return nil, false
 	}
 	parts := strings.Split(text, ";")
 	segs := make([]billingHeaderFieldSegment, len(parts))
 	for i, part := range parts {
 		seg := billingHeaderFieldSegment{raw: part}
+		if i == 0 {
+			afterColonRaw := part[colonIdx+1:]
+			afterColonWSLen := len(afterColonRaw) - len(strings.TrimLeft(afterColonRaw, " \t"))
+			seg.prefix = part[:colonIdx+1+afterColonWSLen]
+			rest := afterColonRaw[afterColonWSLen:]
+			keyPart, valPart, hasEq := strings.Cut(rest, "=")
+			seg.hasEquals = hasEq
+			if hasEq {
+				seg.key = strings.TrimSpace(keyPart)
+				seg.value = strings.TrimSpace(valPart)
+			}
+			segs[i] = seg
+			continue
+		}
+
 		wsLen := len(part) - len(strings.TrimLeft(part, " \t"))
 		seg.leadingWS = part[:wsLen]
 		trimmed := part[wsLen:]
@@ -149,18 +180,7 @@ func parseBillingHeaderSegments(text string) ([]billingHeaderFieldSegment, bool)
 		keyPart, valPart, hasEq := strings.Cut(trimmed, "=")
 		seg.hasEquals = hasEq
 		if hasEq {
-			keyTrimmed := strings.TrimSpace(keyPart)
-			if i == 0 && strings.HasPrefix(keyTrimmed, claudeCodeBillingHeaderPrefix) {
-				afterPrefix := keyTrimmed[len(claudeCodeBillingHeaderPrefix):]
-				if strings.HasPrefix(afterPrefix, ":") {
-					colonIdx := strings.Index(trimmed, ":")
-					afterColonRaw := trimmed[colonIdx+1:]
-					afterColonWSLen := len(afterColonRaw) - len(strings.TrimLeft(afterColonRaw, " \t"))
-					seg.prefix = trimmed[:colonIdx+1+afterColonWSLen]
-					keyTrimmed = strings.TrimSpace(afterPrefix[1:])
-				}
-			}
-			seg.key = keyTrimmed
+			seg.key = strings.TrimSpace(keyPart)
 			seg.value = strings.TrimSpace(valPart)
 		}
 		segs[i] = seg
@@ -170,11 +190,19 @@ func parseBillingHeaderSegments(text string) ([]billingHeaderFieldSegment, bool)
 
 // extractBillingHeaderFieldsFromText 按精确分号字段边界提取 cc_version（三段 semver）、
 // cc_entrypoint 与 cch，兼容等号两侧空白，且绝不误配扩展键（如 x_cc_entrypoint / cc_entrypoint_extra / cc_version_min）。
+// 同一归因块内若出现互相冲突的重复字段：
+//   - cc_entrypoint 冲突时返回非白名单占位 "conflict"，使第一方分类与白名单校验统一拒收歧义输入；
+//   - cc_version / cch 冲突时返回空串，避免透传歧义版本或签名。
 func extractBillingHeaderFieldsFromText(text string) (version, entrypoint, cch string, isBilling bool) {
 	segs, ok := parseBillingHeaderSegments(text)
 	if !ok {
 		return "", "", "", false
 	}
+	var (
+		seenVersion, versionConflict       bool
+		seenEntrypoint, entrypointConflict bool
+		seenCCH, cchConflict               bool
+	)
 	for _, seg := range segs {
 		if !seg.hasEquals {
 			continue
@@ -182,38 +210,100 @@ func extractBillingHeaderFieldsFromText(text string) (version, entrypoint, cch s
 		switch seg.key {
 		case "cc_version":
 			if m := billingVersionValueRe.FindStringSubmatch(seg.value); len(m) >= 2 {
-				version = m[1]
+				if seenVersion && version != m[1] {
+					versionConflict = true
+				} else {
+					version = m[1]
+					seenVersion = true
+				}
 			}
 		case "cc_entrypoint":
-			entrypoint = seg.value
+			if seg.value == "" {
+				continue
+			}
+			if seenEntrypoint && entrypoint != seg.value {
+				entrypointConflict = true
+			} else {
+				entrypoint = seg.value
+				seenEntrypoint = true
+			}
 		case "cch":
 			if billingCCHValueRe.MatchString(seg.value) {
-				cch = seg.value
+				if seenCCH && cch != seg.value {
+					cchConflict = true
+				} else {
+					cch = seg.value
+					seenCCH = true
+				}
 			}
 		}
+	}
+	if versionConflict {
+		version = ""
+	}
+	if entrypointConflict {
+		entrypoint = "conflict"
+	}
+	if cchConflict {
+		cch = ""
 	}
 	return version, entrypoint, cch, true
 }
 
-// extractBillingHeaderFields 从 body.system 中首个 x-anthropic-billing-header 块提取
-// 精确字段边界下的 cc_version、cc_entrypoint 与 cch。
+// extractBillingHeaderFields 从 body.system 中全部严格边界的 x-anthropic-billing-header: 块提取
+// 精确字段边界下的 cc_version、cc_entrypoint 与 cch；若多个归因块存在冲突字段则按冲突处理。
 func extractBillingHeaderFields(body []byte) (version, entrypoint, cch string, found bool) {
 	systemResult := gjson.GetBytes(body, "system")
 	if !systemResult.Exists() || !systemResult.IsArray() {
 		return "", "", "", false
 	}
+	var (
+		versionConflict    bool
+		entrypointConflict bool
+		cchConflict        bool
+	)
 	systemResult.ForEach(func(_, item gjson.Result) bool {
 		text := item.Get("text")
 		if !text.Exists() || text.Type != gjson.String {
 			return true
 		}
 		v, ep, c, ok := extractBillingHeaderFieldsFromText(text.String())
-		if ok {
-			version, entrypoint, cch, found = v, ep, c, true
-			return false
+		if !ok {
+			return true
+		}
+		found = true
+		if v != "" {
+			if version != "" && version != v {
+				versionConflict = true
+			} else {
+				version = v
+			}
+		}
+		if ep != "" {
+			if ep == "conflict" || (entrypoint != "" && entrypoint != ep) {
+				entrypointConflict = true
+			} else {
+				entrypoint = ep
+			}
+		}
+		if c != "" {
+			if cch != "" && cch != c {
+				cchConflict = true
+			} else {
+				cch = c
+			}
 		}
 		return true
 	})
+	if versionConflict {
+		version = ""
+	}
+	if entrypointConflict {
+		entrypoint = "conflict"
+	}
+	if cchConflict {
+		cch = ""
+	}
 	return version, entrypoint, cch, found
 }
 
@@ -276,9 +366,7 @@ func stripBillingAttributionBlocksFromSystem(body []byte) []byte {
 	systemResult.ForEach(func(_, item gjson.Result) bool {
 		text := item.Get("text")
 		if text.Exists() && text.Type == gjson.String {
-			rawText := text.String()
-			ver, ep, cch, isBilling := extractBillingHeaderFieldsFromText(rawText)
-			if strings.HasPrefix(rawText, firstparty.BillingPrefix) || (isBilling && (ver != "" || ep != "" || cch != "")) {
+			if _, isBilling := hasBillingHeaderPrefixBoundary(text.String()); isBilling {
 				removed = true
 				return true
 			}

@@ -211,7 +211,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	body := parsed.Body.Bytes()
 	// 在任何 body 改写（含关信封时 system 前移或 mimicry 归一化）之前冻结原始会话标识与上下文，
 	// 保证与 count_tokens 共用同一入口与同一可信 IP 策略。
-	freezeRawOAuthSessionIdentity(c, body, parsed)
+	s.freezeRawOAuthSessionIdentityWithService(ctx, c, body, parsed, false)
 	replaceBody := func(next []byte) error {
 		if err := parsed.ReplaceBody(next); err != nil {
 			return fmt.Errorf("rewrite request body: %w", err)

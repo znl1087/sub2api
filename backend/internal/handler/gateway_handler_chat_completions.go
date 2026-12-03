@@ -202,6 +202,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
+		// 选路前冻结原始会话标识并观察当前共享绑定代次，供原子 CAS 校验迟到请求（R2-3）。
+		h.gatewayService.ObserveClaudeOAuthSessionBinding(c.Request.Context(), c, body, parsedReq)
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
 			if failoverClientGone(c) {
@@ -377,10 +379,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 
 		if err != nil {
-			if errors.Is(err, service.ErrOutboundSessionUnavailable) {
-				if !c.Writer.Written() {
-					h.chatCompletionsErrorResponse(c, http.StatusServiceUnavailable, "server_error", "Session binding store unavailable, please retry")
-				}
+			if service.IsOutboundSessionRetryableError(err) {
+				h.handleOutboundSessionError(c, reqLog, account.ID, err, EndpointChatCompletions, streamStarted)
 				return
 			}
 			var failoverErr *service.UpstreamFailoverError

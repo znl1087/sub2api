@@ -533,12 +533,17 @@ func TestB3_AnonymousIsolationHeaderPriorityAndResponsesPreAPICompatExtraction(t
 		l2 := sendResp(`{"model":"claude-opus-5-5","metadata":{"user_id":` + strconvQuote(legacyUID2) + `},"input":"same text"}`)
 		require.NotEqual(t, l1, l2, "/v1/responses must extract legacy metadata.user_id before apicompat strips it")
 
-		// Explicit OpenAI/Responses anchors: prompt_cache_key & conversation
-		pck1a := sendResp(`{"model":"claude-opus-5-5","prompt_cache_key":"cache-conv-alpha","input":"hello"}`)
-		pck1b := sendResp(`{"model":"claude-opus-5-5","prompt_cache_key":"cache-conv-alpha","input":"follow up"}`)
-		pck2 := sendResp(`{"model":"claude-opus-5-5","prompt_cache_key":"cache-conv-beta","input":"hello"}`)
-		require.Equal(t, pck1a, pck1b)
-		require.NotEqual(t, pck1a, pck2)
+		// Explicit OpenAI/Responses conversation anchor (string & object) merges same conversation,
+		// while bare shared prompt_cache_key must NOT merge unrelated conversations (R2-6).
+		conv1a := sendResp(`{"model":"claude-opus-5-5","conversation":"conv-alpha","prompt_cache_key":"shared-pck","input":"hello"}`)
+		conv1b := sendResp(`{"model":"claude-opus-5-5","conversation":{"id":"conv-alpha"},"prompt_cache_key":"shared-pck","input":"follow up"}`)
+		conv2 := sendResp(`{"model":"claude-opus-5-5","conversation":"conv-beta","prompt_cache_key":"shared-pck","input":"hello"}`)
+		require.Equal(t, conv1a, conv1b)
+		require.NotEqual(t, conv1a, conv2, "same prompt_cache_key with different conversation IDs must never merge")
+
+		pckOnly1 := sendResp(`{"model":"claude-opus-5-5","prompt_cache_key":"shared-pck-only","input":"hello"}`)
+		pckOnly2 := sendResp(`{"model":"claude-opus-5-5","prompt_cache_key":"shared-pck-only","input":"hello"}`)
+		require.NotEqual(t, pckOnly1, pckOnly2, "bare shared prompt_cache_key without conversation must not merge unrelated conversations")
 	})
 }
 
@@ -764,15 +769,19 @@ func TestB8_SwitchClearsPreviousMessageIDEverywhereAndMPTSafeOnSwitch(t *testing
 		accB := newOAuthAccountWithVersion(802, strings.Repeat("8b", 32), "uuid-8b", "2.1.332", nil)
 
 		rawSID := "88888888-1111-4222-8333-444444444444"
-		rawClientUID := FormatMetadataUserID(strings.Repeat("cc", 32), "client-own-acc", rawSID, "2.1.332")
+		// 全新单轮请求携带空 account_uuid（如 API-key 模式 CLI）或与当前账号匹配的 account_uuid，
+		// 可在冷启动时建立已验证的 gen=1 直通绑定（R2-5）。
+		rawClientUID := FormatMetadataUserID(strings.Repeat("cc", 32), "uuid-8a", rawSID, "2.1.332")
 
-		send := func(acc *Account) (*http.Request, []byte) {
-			rawBody := []byte(`{"model":"claude-opus-5-5","metadata":{"user_id":` + strconvQuote(rawClientUID) + `},"diagnostics":{"previous_message_id":"msg_body_from_a","thinking_enabled":true},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.332.abc; cc_entrypoint=cli;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}],"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","id":"msg_hist_from_a","content":[{"type":"text","text":"ans"}]},{"role":"user","content":"turn 2"}]}`)
-			c, _ := newGinContextWithAPIKey(t, "/v1/messages", http.Header{
-				"User-Agent":                    []string{"claude-cli/2.1.332 (external, cli)"},
-				"X-Claude-Code-Session-Id":      []string{rawSID},
-				"X-Claude-Code-Prev-Message-Id": []string{"msg_hdr_from_a"},
-			}, 88)
+		sendBody := func(acc *Account, rawBody []byte, prevHdr string) (*http.Request, []byte) {
+			hdrs := http.Header{
+				"User-Agent":               []string{"claude-cli/2.1.332 (external, cli)"},
+				"X-Claude-Code-Session-Id": []string{rawSID},
+			}
+			if prevHdr != "" {
+				hdrs.Set("X-Claude-Code-Prev-Message-Id", prevHdr)
+			}
+			c, _ := newGinContextWithAPIKey(t, "/v1/messages", hdrs, 88)
 			parsed, err := ParseGatewayRequest(NewRequestBodyRef(rawBody), PlatformAnthropic)
 			require.NoError(t, err)
 			_, err = gw.Forward(context.Background(), c, acc, parsed)
@@ -781,14 +790,23 @@ func TestB8_SwitchClearsPreviousMessageIDEverywhereAndMPTSafeOnSwitch(t *testing
 			return upstream.requests[n], upstream.bodies[n]
 		}
 
-		// Turn 1 on Account A (gen=1, no switch): enable_metadata_passthrough=true passes raw client metadata through.
-		reqA1, bodyA1 := send(accA)
+		// Turn 1 on Account A (fresh single-turn -> gen=1 verified passthrough binding).
+		freshBody := []byte(`{"model":"claude-opus-5-5","metadata":{"user_id":` + strconvQuote(rawClientUID) + `},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.332.abc; cc_entrypoint=cli;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}],"messages":[{"role":"user","content":"turn 1"}]}`)
+		reqA1, bodyA1 := sendBody(accA, freshBody, "")
 		require.Equal(t, rawClientUID, gjson.GetBytes(bodyA1, "metadata.user_id").String())
 		require.Equal(t, rawSID, getHeaderRaw(reqA1.Header, "X-Claude-Code-Session-Id"))
-		require.Equal(t, "msg_body_from_a", gjson.GetBytes(bodyA1, "diagnostics.previous_message_id").String())
 
-		// Turn 2 switches A -> B: MUST rotate SID & clear body diagnostics.previous_message_id + header!
-		reqB1, bodyB1 := send(accB)
+		// Simulate Account A producing msg_body_from_a & msg_hdr_from_a, then Turn 2 continues on Account A (gen=1).
+		gw.identityService.RecordOutboundMessageOwner(context.Background(), 88, "msg_body_from_a", accA.ID)
+		gw.identityService.RecordOutboundMessageOwner(context.Background(), 88, "msg_hdr_from_a", accA.ID)
+		followUpBody := []byte(`{"model":"claude-opus-5-5","metadata":{"user_id":` + strconvQuote(rawClientUID) + `},"diagnostics":{"previous_message_id":"msg_body_from_a","thinking_enabled":true},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.332.abc; cc_entrypoint=cli;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}],"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","id":"msg_hist_from_a","content":[{"type":"text","text":"ans"}]},{"role":"user","content":"turn 2"}]}`)
+		reqA2, bodyA2 := sendBody(accA, followUpBody, "msg_hdr_from_a")
+		require.Equal(t, rawClientUID, gjson.GetBytes(bodyA2, "metadata.user_id").String())
+		require.Equal(t, rawSID, getHeaderRaw(reqA2.Header, "X-Claude-Code-Session-Id"))
+		require.Equal(t, "msg_body_from_a", gjson.GetBytes(bodyA2, "diagnostics.previous_message_id").String())
+
+		// Turn 3 switches A -> B: MUST rotate SID & clear body diagnostics.previous_message_id + header!
+		reqB1, bodyB1 := sendBody(accB, followUpBody, "msg_hdr_from_a")
 		uidB1 := ParseMetadataUserID(gjson.GetBytes(bodyB1, "metadata.user_id").String())
 		require.NotNil(t, uidB1)
 		require.Regexp(t, uuidv4Pattern, uidB1.SessionID)
@@ -798,12 +816,15 @@ func TestB8_SwitchClearsPreviousMessageIDEverywhereAndMPTSafeOnSwitch(t *testing
 		prevInBodyB1 := gjson.GetBytes(bodyB1, "diagnostics.previous_message_id")
 		require.True(t, !prevInBodyB1.Exists() || prevInBodyB1.Type == gjson.Null, "body diagnostics.previous_message_id must be cleared on switch")
 
-		// Turn 3 continues on Account B (gen=2 > 1): MUST keep sid_B, NEVER revert to leaking Account A's rawSID!
-		reqB2, bodyB2 := send(accB)
+		// Turn 4 continues on Account B (gen=2 > 1): MUST keep sid_B and STILL strip Account A's previous_message_id!
+		reqB2, bodyB2 := sendBody(accB, followUpBody, "msg_hdr_from_a")
 		uidB2 := ParseMetadataUserID(gjson.GetBytes(bodyB2, "metadata.user_id").String())
 		require.NotNil(t, uidB2)
-		require.Equal(t, uidB1.SessionID, uidB2.SessionID, "Turn 3 on B under MPT=true must stay on rotated sid_B, never revert to rawSID")
+		require.Equal(t, uidB1.SessionID, uidB2.SessionID, "Turn 4 on B under MPT=true must stay on rotated sid_B, never revert to rawSID")
 		require.Equal(t, uidB1.SessionID, getHeaderRaw(reqB2.Header, "X-Claude-Code-Session-Id"))
+		require.Empty(t, getHeaderRaw(reqB2.Header, "X-Claude-Code-Prev-Message-Id"))
+		prevInBodyB2 := gjson.GetBytes(bodyB2, "diagnostics.previous_message_id")
+		require.True(t, !prevInBodyB2.Exists() || prevInBodyB2.Type == gjson.Null, "Account B follow-up must still clear Account A's previous_message_id")
 	})
 
 	t.Run("mimicry_firstparty_switch_blocks_assistant_history_and_body_backfill", func(t *testing.T) {

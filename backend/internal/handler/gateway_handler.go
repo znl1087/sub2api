@@ -516,10 +516,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				accountReleaseFunc()
 			}
 			if err != nil {
-				if errors.Is(err, service.ErrOutboundSessionUnavailable) {
-					if !c.Writer.Written() {
-						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry", streamStarted)
-					}
+				if service.IsOutboundSessionRetryableError(err) {
+					h.handleOutboundSessionError(c, reqLog, account.ID, err, EndpointMessages, streamStarted)
 					return
 				}
 				var failoverErr *service.UpstreamFailoverError
@@ -680,6 +678,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 				return
 			}
+
+			// 选路前冻结原始会话标识并观察当前共享绑定代次，供原子 CAS 校验迟到请求（R2-3）。
+			h.gatewayService.ObserveClaudeOAuthSessionBinding(c.Request.Context(), c, body, parsedReq)
 
 			// 选择支持该模型的账号
 			reqLog.Info("sticky.selecting_account",
@@ -1077,10 +1078,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
 					return
 				}
-				if errors.Is(err, service.ErrOutboundSessionUnavailable) {
-					if !c.Writer.Written() {
-						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry", streamStarted)
-					}
+				if service.IsOutboundSessionRetryableError(err) {
+					h.handleOutboundSessionError(c, reqLog, account.ID, err, EndpointMessages, streamStarted)
 					return
 				}
 				var failoverErr *service.UpstreamFailoverError
@@ -2148,6 +2147,85 @@ func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, statu
 	h.errorResponseWithCode(c, status, errType, code, message)
 }
 
+func outboundSessionRetryableMessage(err error) string {
+	if errors.Is(err, service.ErrOutboundSessionConflict) {
+		return "Session binding state changed concurrently, please retry"
+	}
+	return "Session binding store unavailable, please retry"
+}
+
+// handleOutboundSessionError 统一处理出站会话绑定存储故障（ErrOutboundSessionUnavailable）与
+// 代次 CAS 冲突（ErrOutboundSessionConflict）的可重试 503 终止路径（R2-1 / R2-3）：
+//   - 尚未提交任何响应字节时，返回各入口原生 503 JSON 响应；
+//   - 若仅提交了队列 SSE 心跳（尚未写出业务语义数据或终止帧），按各协议写出终止错误事件
+//     （Messages: Anthropic SSE event: error；Chat Completions: 兼容流式 error 帧且不补 [DONE]；
+//     Responses: response.failed SSE 事件），并标记 ops 流内错误与响应已提交；
+//   - 已写出业务语义数据或终止帧时遵循既有提交检查，避免二次追加破坏流结构。
+func (h *GatewayHandler) handleOutboundSessionError(
+	c *gin.Context,
+	reqLog *zap.Logger,
+	accountID int64,
+	err error,
+	endpoint string,
+	streamStarted bool,
+) {
+	const (
+		status  = http.StatusServiceUnavailable
+		errType = "service_unavailable"
+	)
+	message := outboundSessionRetryableMessage(err)
+	if reqLog != nil {
+		reqLog.Warn("gateway.outbound_session_retryable_error",
+			zap.String("endpoint", endpoint),
+			zap.Int64("account_id", accountID),
+			zap.Int("status", status),
+			zap.Bool("stream_started", streamStarted),
+			zap.Error(err),
+		)
+	}
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return
+	}
+	if !c.Writer.Written() {
+		switch endpoint {
+		case EndpointChatCompletions:
+			h.chatCompletionsErrorResponse(c, status, errType, message)
+		case EndpointResponses:
+			h.responsesErrorResponse(c, status, errType, message)
+		default:
+			h.errorResponse(c, status, errType, message)
+		}
+		service.MarkResponseCommitted(c)
+		return
+	}
+	if !gatewayStreamHasOnlyHeartbeats(c) {
+		return
+	}
+
+	service.MarkOpsStreamError(c, errType, message, status)
+	service.MarkResponseCommitted(c)
+
+	if endpoint == EndpointResponses || inboundIsResponses(c) {
+		writeResponsesFailedSSE(c, "server_error", errType, message)
+		return
+	}
+	flusher, ok := c.Writer.(http.Flusher)
+	if !ok {
+		return
+	}
+	var errorEvent string
+	switch endpoint {
+	case EndpointChatCompletions:
+		errorEvent = `event: error` + "\n" + `data: {"error":{"type":` + strconv.Quote(errType) + `,"message":` + strconv.Quote(message) + `}}` + "\n\n"
+	default:
+		errorEvent = `event: error` + "\n" + `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + `,"message":` + strconv.Quote(message) + `}}` + "\n\n"
+	}
+	if _, writeErr := fmt.Fprint(c.Writer, errorEvent); writeErr != nil {
+		_ = c.Error(writeErr)
+	}
+	flusher.Flush()
+}
+
 // ensureForwardErrorResponse 在 Forward 返回错误但尚未写响应时补写统一错误响应。
 // Writer 已被写过时（ping 已 flush）走 streamStarted 分支，
 // 让 handleStreamingAwareError 通过 SSE 发协议合规的终止事件，
@@ -2364,6 +2442,9 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 			return
 		}
 
+		// 选路前冻结原始会话标识并观察当前共享绑定代次，供原子 CAS 校验迟到请求（R2-3）。
+		h.gatewayService.ObserveClaudeOAuthSessionBinding(c.Request.Context(), c, body, parsedReq)
+
 		account, err := h.gatewayService.SelectAccountForModelWithExclusions(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model, fs.FailedAccountIDs)
 		if err != nil {
 			if failoverClientGone(c) {
@@ -2411,26 +2492,23 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 					return
 				}
 				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+				// CountTokens 通过 SelectAccountForModelWithExclusions 选号，不注册 SessionLimitCache 会话槽，
+				// 因此中间重试与失败路径严禁调用 ReleaseAccountSession，避免误删同会话活跃 messages 记录（R2-2）。
 				switch action {
 				case FailoverContinue:
-					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
 					continue
 				case FailoverExhausted:
-					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
 					h.handleCountTokensFailoverExhausted(c, fs.LastFailoverErr)
 					return
 				case FailoverCanceled:
-					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
 					failoverClientGone(c)
 					return
 				}
 			}
-			if errors.Is(err, service.ErrOutboundSessionUnavailable) && !c.Writer.Written() {
-				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry")
+			if service.IsOutboundSessionRetryableError(err) && !c.Writer.Written() {
+				h.errorResponse(c, http.StatusServiceUnavailable, "service_unavailable", outboundSessionRetryableMessage(err))
 			}
 			reqLog.Error("gateway.count_tokens_forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-			// 上游未服务该会话，立即释放选号时注册的会话槽（客户端可能已断开，用独立 ctx）
-			h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
 			return
 		}
 		return
