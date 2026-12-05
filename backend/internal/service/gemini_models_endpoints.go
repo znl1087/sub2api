@@ -149,8 +149,8 @@ type geminiModelsAdmissionPage struct {
 }
 
 func parseGeminiModelsAdmissionPage(body []byte) (geminiModelsAdmissionPage, error) {
-	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(body, &envelope); err != nil || envelope == nil {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list JSON")
 	}
 
@@ -159,15 +159,25 @@ func parseGeminiModelsAdmissionPage(body []byte) (geminiModelsAdmissionPage, err
 		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list payload")
 	}
 
+	var rawPage struct {
+		Models        json.RawMessage `json:"models"`
+		NextPageToken string          `json:"nextPageToken"`
+	}
+	if err := json.Unmarshal(body, &rawPage); err != nil {
+		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list payload")
+	}
+
 	var page geminiModelsAdmissionPage
-	if rawModels, exists := envelope["models"]; exists {
-		if bytes.Equal(bytes.TrimSpace(rawModels), []byte("null")) {
+	if len(rawPage.Models) > 0 {
+		if catalog.Models == nil || bytes.Equal(bytes.TrimSpace(rawPage.Models), []byte("null")) {
 			return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list models field")
 		}
-		if err := json.Unmarshal(rawModels, &page.models); err != nil {
+		if err := json.Unmarshal(rawPage.Models, &page.models); err != nil {
 			return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list models field")
 		}
 		page.hasModels = true
+	} else if catalog.Models != nil {
+		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list payload")
 	}
 
 	for _, model := range catalog.Models {
@@ -176,16 +186,7 @@ func parseGeminiModelsAdmissionPage(body []byte) (geminiModelsAdmissionPage, err
 		}
 	}
 
-	if rawNextToken, exists := envelope["nextPageToken"]; exists && !bytes.Equal(bytes.TrimSpace(rawNextToken), []byte("null")) {
-		var nextToken string
-		if err := json.Unmarshal(rawNextToken, &nextToken); err != nil {
-			return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list nextPageToken")
-		}
-		if nextToken != "" {
-			page.nextPageToken = nextToken
-		}
-	}
-
+	page.nextPageToken = rawPage.NextPageToken
 	return page, nil
 }
 

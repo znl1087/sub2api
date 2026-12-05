@@ -783,3 +783,103 @@ func TestGeminiV1BetaAdmission_OpaqueSpacePageTokenPassesAdmission(t *testing.T)
 	require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
 	require.EqualValues(t, 4, upstream.calls.Load())
 }
+
+func TestGeminiV1BetaAdmission_CaseFoldedAndNullVariantEnvelopes(t *testing.T) {
+	allowlist := service.GroupModelAllowlist{
+		Enabled: true,
+		Models:  []string{"gemini-a", "gemini-b", "gemini-target"},
+	}
+	const targetPath = "/v1beta/models/gemini-target:generateContent"
+
+	t.Run("single page case-folded Models serves public 200 unchanged and admits 204", func(t *testing.T) {
+		const body = `{"Models":[{"name":"models/gemini-target"}],"nextPageToken":""}`
+		upstream := &geminiAdmissionFuncUpstream{do: func(*http.Request) (*http.Response, error) {
+			return geminiAdmissionOKResponse(body), nil
+		}}
+		router := newGeminiAdmissionTestRouter(upstream, allowlist)
+
+		public := performGeminiAdmissionRequest(router, http.MethodGet, "/v1beta/models")
+		require.Equal(t, http.StatusOK, public.Code, public.Body.String())
+		require.Equal(t, body, public.Body.String())
+
+		admit := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, admit.Code, admit.Body.String())
+
+		repeat := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+	})
+
+	t.Run("single page null case variant returns 503 without caching and recovers immediately", func(t *testing.T) {
+		const invalidBody = `{"models":[{"name":"models/gemini-target"}],"Models":null,"nextPageToken":""}`
+		const validBody = `{"models":[{"name":"models/gemini-target"}],"nextPageToken":""}`
+		var healthy atomic.Bool
+		upstream := &geminiAdmissionFuncUpstream{do: func(*http.Request) (*http.Response, error) {
+			if healthy.Load() {
+				return geminiAdmissionOKResponse(validBody), nil
+			}
+			return geminiAdmissionOKResponse(invalidBody), nil
+		}}
+		router := newGeminiAdmissionTestRouter(upstream, allowlist)
+
+		first := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusServiceUnavailable, first.Code, first.Body.String())
+		require.EqualValues(t, 1, upstream.calls.Load())
+
+		healthy.Store(true)
+		retry := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, retry.Code, retry.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+
+		repeat := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+	})
+
+	t.Run("multi-page case-folded page 2 merges cleanly and admits 204", func(t *testing.T) {
+		upstream := &geminiAdmissionFuncUpstream{do: func(req *http.Request) (*http.Response, error) {
+			if req.URL.Query().Get("pageToken") == "page-two" {
+				return geminiAdmissionOKResponse(`{"Models":[{"name":"models/gemini-b"}]}`), nil
+			}
+			return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-a"}],"nextPageToken":"page-two"}`), nil
+		}}
+		router := newGeminiAdmissionTestRouter(upstream, allowlist)
+		const path = "/v1beta/models/gemini-b:generateContent"
+
+		admit := performGeminiAdmissionRequest(router, http.MethodPost, path)
+		require.Equal(t, http.StatusNoContent, admit.Code, admit.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+
+		repeat := performGeminiAdmissionRequest(router, http.MethodPost, path)
+		require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+	})
+
+	t.Run("multi-page page 2 null case variant returns 503 without caching and recovers", func(t *testing.T) {
+		var healthy atomic.Bool
+		upstream := &geminiAdmissionFuncUpstream{do: func(req *http.Request) (*http.Response, error) {
+			if req.URL.Query().Get("pageToken") == "" {
+				return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-a"}],"nextPageToken":"page-two"}`), nil
+			}
+			if healthy.Load() {
+				return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-b"}]}`), nil
+			}
+			return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-b"}],"Models":null}`), nil
+		}}
+		router := newGeminiAdmissionTestRouter(upstream, allowlist)
+		const path = "/v1beta/models/gemini-b:generateContent"
+
+		first := performGeminiAdmissionRequest(router, http.MethodPost, path)
+		require.Equal(t, http.StatusServiceUnavailable, first.Code, first.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+
+		healthy.Store(true)
+		retry := performGeminiAdmissionRequest(router, http.MethodPost, path)
+		require.Equal(t, http.StatusNoContent, retry.Code, retry.Body.String())
+		require.EqualValues(t, 4, upstream.calls.Load())
+
+		repeat := performGeminiAdmissionRequest(router, http.MethodPost, path)
+		require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
+		require.EqualValues(t, 4, upstream.calls.Load())
+	})
+}
