@@ -142,10 +142,60 @@ func (s *GeminiMessagesCompatService) ForwardListModelsForAdmission(ctx context.
 	}
 }
 
+type geminiAdmissionModel struct {
+	typed  gemini.Model
+	raw    json.RawMessage
+	merged bool
+}
+
+func (m *geminiAdmissionModel) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if err := json.Unmarshal(trimmed, &m.typed); err != nil {
+		return err
+	}
+	if m.raw == nil {
+		m.raw = append(json.RawMessage(nil), trimmed...)
+	} else {
+		m.merged = true
+	}
+	return nil
+}
+
+func (m geminiAdmissionModel) MarshalJSON() ([]byte, error) {
+	if !m.merged && len(m.raw) > 0 {
+		return m.raw, nil
+	}
+	return json.Marshal(m.typed)
+}
+
+type geminiAdmissionModelList struct {
+	items   []geminiAdmissionModel
+	present bool
+	isNull  bool
+}
+
+func (l *geminiAdmissionModelList) UnmarshalJSON(data []byte) error {
+	l.present = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		l.items = nil
+		l.isNull = true
+		return nil
+	}
+	l.isNull = false
+	return json.Unmarshal(data, &l.items)
+}
+
 type geminiModelsAdmissionPage struct {
-	models        []json.RawMessage
+	models        []geminiAdmissionModel
 	hasModels     bool
 	nextPageToken string
+}
+
+func normalizeGeminiAdmissionModelName(name string) string {
+	return strings.TrimPrefix(strings.TrimSpace(name), "models/")
 }
 
 func parseGeminiModelsAdmissionPage(body []byte) (geminiModelsAdmissionPage, error) {
@@ -154,59 +204,48 @@ func parseGeminiModelsAdmissionPage(body []byte) (geminiModelsAdmissionPage, err
 		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list JSON")
 	}
 
-	var catalog gemini.ModelsListResponse
-	if err := json.Unmarshal(body, &catalog); err != nil {
+	var envelope struct {
+		Models        geminiAdmissionModelList `json:"models"`
+		NextPageToken *string                  `json:"nextPageToken"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
 		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list payload")
 	}
-
-	var rawPage struct {
-		Models        json.RawMessage `json:"models"`
-		NextPageToken string          `json:"nextPageToken"`
-	}
-	if err := json.Unmarshal(body, &rawPage); err != nil {
-		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list payload")
+	if envelope.Models.isNull {
+		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list models field")
 	}
 
-	var page geminiModelsAdmissionPage
-	if len(rawPage.Models) > 0 {
-		if catalog.Models == nil || bytes.Equal(bytes.TrimSpace(rawPage.Models), []byte("null")) {
-			return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list models field")
-		}
-		if err := json.Unmarshal(rawPage.Models, &page.models); err != nil {
-			return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list models field")
-		}
-		page.hasModels = true
-	} else if catalog.Models != nil {
-		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list payload")
-	}
-
-	for _, model := range catalog.Models {
-		if strings.TrimPrefix(strings.TrimSpace(model.Name), "models/") == "" {
+	for _, model := range envelope.Models.items {
+		if normalizeGeminiAdmissionModelName(model.typed.Name) == "" {
 			return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model name")
 		}
 	}
 
-	page.nextPageToken = rawPage.NextPageToken
-	return page, nil
+	var nextPageToken string
+	if envelope.NextPageToken != nil {
+		nextPageToken = *envelope.NextPageToken
+	}
+
+	return geminiModelsAdmissionPage{
+		models:        envelope.Models.items,
+		hasModels:     envelope.Models.present,
+		nextPageToken: nextPageToken,
+	}, nil
 }
 
-func appendUniqueGeminiModelRaw(dst []json.RawMessage, seen map[string]struct{}, items []json.RawMessage) ([]json.RawMessage, error) {
-	for _, raw := range items {
-		var model gemini.Model
-		if err := json.Unmarshal(raw, &model); err != nil {
-			return nil, errors.New("invalid Gemini model entry")
-		}
-		key := strings.TrimPrefix(strings.TrimSpace(model.Name), "models/")
+func appendUniqueGeminiAdmissionModels(dst []geminiAdmissionModel, seen map[string]struct{}, items []geminiAdmissionModel) []geminiAdmissionModel {
+	for _, model := range items {
+		key := normalizeGeminiAdmissionModelName(model.typed.Name)
 		if key == "" {
-			return nil, errors.New("invalid Gemini model name")
+			continue
 		}
 		if _, exists := seen[key]; exists {
 			continue
 		}
 		seen[key] = struct{}{}
-		dst = append(dst, raw)
+		dst = append(dst, model)
 	}
-	return dst, nil
+	return dst
 }
 
 // fetchListModelsForAdmission fetches the complete credential-scoped catalog for
@@ -244,12 +283,9 @@ func (s *GeminiMessagesCompatService) fetchListModelsForAdmission(ctx context.Co
 		return first, true, nil
 	}
 
-	models := make([]json.RawMessage, 0, len(page.models))
+	models := make([]geminiAdmissionModel, 0, len(page.models))
 	seenModels := make(map[string]struct{}, len(page.models))
-	models, err = appendUniqueGeminiModelRaw(models, seenModels, page.models)
-	if err != nil {
-		return nil, false, fmt.Errorf("upstream Gemini model list page 1 invalid model entry: %w", err)
-	}
+	models = appendUniqueGeminiAdmissionModels(models, seenModels, page.models)
 
 	seenPageTokens := make(map[string]struct{}, geminiModelsAdmissionMaxPages)
 	nextToken := page.nextPageToken
@@ -273,10 +309,7 @@ func (s *GeminiMessagesCompatService) fetchListModelsForAdmission(ctx context.Co
 		if err != nil {
 			return nil, false, fmt.Errorf("upstream Gemini model list page %d invalid JSON: %w", fetchedPages+1, err)
 		}
-		models, err = appendUniqueGeminiModelRaw(models, seenModels, nextPage.models)
-		if err != nil {
-			return nil, false, fmt.Errorf("upstream Gemini model list page %d invalid model entry: %w", fetchedPages+1, err)
-		}
+		models = appendUniqueGeminiAdmissionModels(models, seenModels, nextPage.models)
 
 		if nextPage.nextPageToken == "" {
 			complete = true
@@ -293,7 +326,7 @@ func (s *GeminiMessagesCompatService) fetchListModelsForAdmission(ctx context.Co
 	}
 
 	aggregated, err := geminiModelsJSONResult(http.StatusOK, struct {
-		Models []json.RawMessage `json:"models"`
+		Models []geminiAdmissionModel `json:"models"`
 	}{Models: models})
 	if err != nil {
 		return nil, false, err

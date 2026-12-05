@@ -882,4 +882,84 @@ func TestGeminiV1BetaAdmission_CaseFoldedAndNullVariantEnvelopes(t *testing.T) {
 		require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
 		require.EqualValues(t, 4, upstream.calls.Load())
 	})
+
+	t.Run("multi-page repeated case-variant models fields retain decoded name and cache cleanly", func(t *testing.T) {
+		upstream := &geminiAdmissionFuncUpstream{do: func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Query().Get("pageToken") {
+			case "":
+				return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-a"}],"nextPageToken":"page-two"}`), nil
+			case "page-two":
+				return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-target"}],"Models":[{"displayName":"Target"}]}`), nil
+			default:
+				return geminiAdmissionOKResponse(`{"models":null}`), nil
+			}
+		}}
+		router := newGeminiAdmissionTestRouter(upstream, allowlist)
+
+		admit := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, admit.Code, admit.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+
+		repeat := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+	})
+
+	t.Run("NextPageToken followed by canonical null terminates on page 1", func(t *testing.T) {
+		upstream := &geminiAdmissionFuncUpstream{do: func(req *http.Request) (*http.Response, error) {
+			if req.URL.Query().Get("pageToken") == "" {
+				return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-target"}],"NextPageToken":"old-cursor","nextPageToken":null}`), nil
+			}
+			return geminiAdmissionOKResponse(`{"models":null}`), nil
+		}}
+		router := newGeminiAdmissionTestRouter(upstream, allowlist)
+
+		admit := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, admit.Code, admit.Body.String())
+		require.EqualValues(t, 1, upstream.calls.Load())
+
+		repeat := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
+		require.EqualValues(t, 1, upstream.calls.Load())
+	})
+
+	t.Run("nextPageToken followed by folded null terminates on page 1", func(t *testing.T) {
+		upstream := &geminiAdmissionFuncUpstream{do: func(req *http.Request) (*http.Response, error) {
+			if req.URL.Query().Get("pageToken") == "" {
+				return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-target"}],"nextPageToken":"old-cursor","NextPageToken":null}`), nil
+			}
+			return geminiAdmissionOKResponse(`{"models":null}`), nil
+		}}
+		router := newGeminiAdmissionTestRouter(upstream, allowlist)
+
+		admit := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, admit.Code, admit.Body.String())
+		require.EqualValues(t, 1, upstream.calls.Load())
+
+		repeat := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
+		require.EqualValues(t, 1, upstream.calls.Load())
+	})
+
+	t.Run("null nextPageToken followed by NextPageToken follows page-two", func(t *testing.T) {
+		upstream := &geminiAdmissionFuncUpstream{do: func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Query().Get("pageToken") {
+			case "":
+				return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-a"}],"nextPageToken":null,"NextPageToken":"page-two"}`), nil
+			case "page-two":
+				return geminiAdmissionOKResponse(`{"models":[{"name":"models/gemini-target"}]}`), nil
+			default:
+				return geminiAdmissionOKResponse(`{"models":null}`), nil
+			}
+		}}
+		router := newGeminiAdmissionTestRouter(upstream, allowlist)
+
+		admit := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, admit.Code, admit.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+
+		repeat := performGeminiAdmissionRequest(router, http.MethodPost, targetPath)
+		require.Equal(t, http.StatusNoContent, repeat.Code, repeat.Body.String())
+		require.EqualValues(t, 2, upstream.calls.Load())
+	})
 }

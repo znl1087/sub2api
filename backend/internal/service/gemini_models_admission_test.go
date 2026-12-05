@@ -765,4 +765,140 @@ func TestForwardListModelsForAdmission_CaseFoldedModelsEnvelope(t *testing.T) {
 		require.Equal(t, string(first.Body), string(second.Body))
 		require.Equal(t, 2, upstream.requestCount())
 	})
+
+	t.Run("multi-page repeated case-variant models fields retain decoded name and metadata", func(t *testing.T) {
+		upstream := &geminiAdmissionTestUpstream{
+			handler: func(req *http.Request, _ int) (*http.Response, error) {
+				switch req.URL.Query().Get("pageToken") {
+				case "":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-a","x-extension":42}],"nextPageToken":"tok-2"}`), nil
+				case "tok-2":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-target"}],"Models":[{"displayName":"Target"}]}`), nil
+				default:
+					return nil, fmt.Errorf("unexpected pageToken %q", req.URL.Query().Get("pageToken"))
+				}
+			},
+		}
+		svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+		account := newGeminiAdmissionTestAccount(472, "api-key-case-merged-p2")
+
+		first, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, first.StatusCode)
+		require.JSONEq(t, `{"models":[{"name":"models/gemini-a","x-extension":42},{"name":"models/gemini-target","displayName":"Target"}]}`, string(first.Body))
+		require.Equal(t, []string{"", "tok-2"}, upstream.pageTokens())
+
+		second, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, string(first.Body), string(second.Body))
+		require.Equal(t, 2, upstream.requestCount())
+	})
+
+	t.Run("all-empty multi-page catalog marshals empty array instead of null", func(t *testing.T) {
+		upstream := &geminiAdmissionTestUpstream{
+			handler: func(req *http.Request, _ int) (*http.Response, error) {
+				switch req.URL.Query().Get("pageToken") {
+				case "":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[],"nextPageToken":"tok-2"}`), nil
+				case "tok-2":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, `{}`), nil
+				default:
+					return nil, fmt.Errorf("unexpected pageToken %q", req.URL.Query().Get("pageToken"))
+				}
+			},
+		}
+		svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+		account := newGeminiAdmissionTestAccount(473, "api-key-empty-multi")
+
+		first, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, first.StatusCode)
+		require.JSONEq(t, `{"models":[]}`, string(first.Body))
+		require.Equal(t, []string{"", "tok-2"}, upstream.pageTokens())
+
+		var parsed gemini.ModelsListResponse
+		require.NoError(t, json.Unmarshal(first.Body, &parsed))
+		require.NotNil(t, parsed.Models)
+		require.Empty(t, parsed.Models)
+	})
+}
+
+func TestForwardListModelsForAdmission_NullCursorSemantics(t *testing.T) {
+	t.Run("NextPageToken followed by canonical null terminates on page 1", func(t *testing.T) {
+		const rawBody = `{"models":[{"name":"models/gemini-target"}],"NextPageToken":"old-cursor","nextPageToken":null}`
+		upstream := &geminiAdmissionTestUpstream{
+			handler: func(req *http.Request, _ int) (*http.Response, error) {
+				if token := req.URL.Query().Get("pageToken"); token != "" {
+					return nil, fmt.Errorf("unexpected pageToken %q", token)
+				}
+				return newGeminiAdmissionJSONResponse(http.StatusOK, rawBody), nil
+			},
+		}
+		svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+		account := newGeminiAdmissionTestAccount(480, "api-key-null-cursor-1")
+
+		first, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, first.StatusCode)
+		require.Equal(t, rawBody, string(first.Body))
+		require.Equal(t, []string{""}, upstream.pageTokens())
+
+		second, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, rawBody, string(second.Body))
+		require.Equal(t, 1, upstream.requestCount())
+	})
+
+	t.Run("nextPageToken followed by folded null terminates on page 1", func(t *testing.T) {
+		const rawBody = `{"models":[{"name":"models/gemini-target"}],"nextPageToken":"old-cursor","NextPageToken":null}`
+		upstream := &geminiAdmissionTestUpstream{
+			handler: func(req *http.Request, _ int) (*http.Response, error) {
+				if token := req.URL.Query().Get("pageToken"); token != "" {
+					return nil, fmt.Errorf("unexpected pageToken %q", token)
+				}
+				return newGeminiAdmissionJSONResponse(http.StatusOK, rawBody), nil
+			},
+		}
+		svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+		account := newGeminiAdmissionTestAccount(481, "api-key-null-cursor-2")
+
+		first, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, first.StatusCode)
+		require.Equal(t, rawBody, string(first.Body))
+		require.Equal(t, []string{""}, upstream.pageTokens())
+
+		second, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, rawBody, string(second.Body))
+		require.Equal(t, 1, upstream.requestCount())
+	})
+
+	t.Run("null cursor followed by non-empty NextPageToken continues pagination", func(t *testing.T) {
+		upstream := &geminiAdmissionTestUpstream{
+			handler: func(req *http.Request, _ int) (*http.Response, error) {
+				switch req.URL.Query().Get("pageToken") {
+				case "":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-a"}],"nextPageToken":null,"NextPageToken":"page-two"}`), nil
+				case "page-two":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-target"}]}`), nil
+				default:
+					return nil, fmt.Errorf("unexpected pageToken %q", req.URL.Query().Get("pageToken"))
+				}
+			},
+		}
+		svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+		account := newGeminiAdmissionTestAccount(482, "api-key-null-cursor-3")
+
+		first, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, first.StatusCode)
+		require.JSONEq(t, `{"models":[{"name":"models/gemini-a"},{"name":"models/gemini-target"}]}`, string(first.Body))
+		require.Equal(t, []string{"", "page-two"}, upstream.pageTokens())
+
+		second, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, string(first.Body), string(second.Body))
+		require.Equal(t, 2, upstream.requestCount())
+	})
 }
