@@ -143,9 +143,34 @@ func (s *GeminiMessagesCompatService) ForwardListModelsForAdmission(ctx context.
 }
 
 type geminiAdmissionModel struct {
-	typed  gemini.Model
-	raw    json.RawMessage
-	merged bool
+	typed     gemini.Model
+	raw       json.RawMessage
+	rawFields map[string]json.RawMessage
+	merged    bool
+}
+
+func isGeminiAdmissionKnownModelField(key string) bool {
+	return strings.EqualFold(key, "name") ||
+		strings.EqualFold(key, "displayName") ||
+		strings.EqualFold(key, "description") ||
+		strings.EqualFold(key, "supportedGenerationMethods")
+}
+
+func mergeGeminiAdmissionRawFields(dst *map[string]json.RawMessage, data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	if *dst == nil {
+		*dst = make(map[string]json.RawMessage, len(fields))
+	}
+	for k, v := range fields {
+		(*dst)[k] = append(json.RawMessage(nil), v...)
+	}
+	return nil
 }
 
 func (m *geminiAdmissionModel) UnmarshalJSON(data []byte) error {
@@ -158,17 +183,61 @@ func (m *geminiAdmissionModel) UnmarshalJSON(data []byte) error {
 	}
 	if m.raw == nil {
 		m.raw = append(json.RawMessage(nil), trimmed...)
-	} else {
+		return nil
+	}
+	if !m.merged {
+		if err := mergeGeminiAdmissionRawFields(&m.rawFields, m.raw); err != nil {
+			return err
+		}
 		m.merged = true
 	}
-	return nil
+	return mergeGeminiAdmissionRawFields(&m.rawFields, trimmed)
 }
 
 func (m geminiAdmissionModel) MarshalJSON() ([]byte, error) {
 	if !m.merged && len(m.raw) > 0 {
 		return m.raw, nil
 	}
-	return json.Marshal(m.typed)
+	if !m.merged {
+		return json.Marshal(m.typed)
+	}
+
+	out := make(map[string]json.RawMessage, len(m.rawFields)+4)
+	for k, v := range m.rawFields {
+		if isGeminiAdmissionKnownModelField(k) {
+			continue
+		}
+		out[k] = v
+	}
+
+	nameRaw, err := json.Marshal(m.typed.Name)
+	if err != nil {
+		return nil, err
+	}
+	out["name"] = nameRaw
+
+	if m.typed.DisplayName != "" {
+		displayNameRaw, err := json.Marshal(m.typed.DisplayName)
+		if err != nil {
+			return nil, err
+		}
+		out["displayName"] = displayNameRaw
+	}
+	if m.typed.Description != "" {
+		descriptionRaw, err := json.Marshal(m.typed.Description)
+		if err != nil {
+			return nil, err
+		}
+		out["description"] = descriptionRaw
+	}
+	if m.typed.SupportedGenerationMethods != nil {
+		methodsRaw, err := json.Marshal(m.typed.SupportedGenerationMethods)
+		if err != nil {
+			return nil, err
+		}
+		out["supportedGenerationMethods"] = methodsRaw
+	}
+	return json.Marshal(out)
 }
 
 type geminiAdmissionModelList struct {

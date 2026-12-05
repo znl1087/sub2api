@@ -902,3 +902,107 @@ func TestForwardListModelsForAdmission_NullCursorSemantics(t *testing.T) {
 		require.Equal(t, 2, upstream.requestCount())
 	})
 }
+
+func TestForwardListModelsForAdmission_RepeatedModelMetadataFidelity(t *testing.T) {
+	fetchTwoPages := func(t *testing.T, accountID int64, secondPage string) []byte {
+		t.Helper()
+		const firstPage = `{"models":[{"name":"models/gemini-first","x-untouched":{"flag":true}}],"nextPageToken":"tok-2"}`
+		upstream := &geminiAdmissionTestUpstream{
+			handler: func(req *http.Request, _ int) (*http.Response, error) {
+				switch token := req.URL.Query().Get("pageToken"); token {
+				case "":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, firstPage), nil
+				case "tok-2":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, secondPage), nil
+				default:
+					return nil, fmt.Errorf("unexpected pageToken %q", token)
+				}
+			},
+		}
+		svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+		account := newGeminiAdmissionTestAccount(accountID, fmt.Sprintf("api-key-merged-meta-%d", accountID))
+
+		first, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, first.StatusCode)
+
+		cached, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, cached.StatusCode)
+		require.Equal(t, first.Body, cached.Body)
+		require.Equal(t, 2, upstream.requestCount())
+		return first.Body
+	}
+
+	for idx, tc := range []struct {
+		name       string
+		secondPage string
+	}{
+		{
+			name:       "extension_on_last_object",
+			secondPage: `{"models":[{"name":"models/gemini-target"}],"Models":[{"name":"models/gemini-target","displayName":"Target","x-extension":{"limits":[8192,null,{"flag":true}]}}]}`,
+		},
+		{
+			name:       "extension_on_earlier_object",
+			secondPage: `{"models":[{"name":"models/gemini-target","x-extension":{"limits":[8192,null,{"flag":true}]}}],"Models":[{"displayName":"Target"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fetchTwoPages(t, int64(490+idx), tc.secondPage)
+			var catalog struct {
+				Models []map[string]json.RawMessage `json:"models"`
+			}
+			require.NoError(t, json.Unmarshal(body, &catalog))
+			require.Len(t, catalog.Models, 2)
+			require.JSONEq(t, `{"flag":true}`, string(catalog.Models[0]["x-untouched"]))
+			require.JSONEq(t, `"models/gemini-target"`, string(catalog.Models[1]["name"]))
+			require.JSONEq(t, `"Target"`, string(catalog.Models[1]["displayName"]))
+			require.Contains(t, catalog.Models[1], "x-extension")
+			require.JSONEq(t, `{"limits":[8192,null,{"flag":true}]}`, string(catalog.Models[1]["x-extension"]))
+		})
+	}
+
+	t.Run("explicit_empty_known_field", func(t *testing.T) {
+		const secondPage = `{"models":[{"name":"models/gemini-target","supportedGenerationMethods":["generateContent"]}],"Models":[{"name":"models/gemini-target","supportedGenerationMethods":[]}]}`
+		var expected gemini.ModelsListResponse
+		require.NoError(t, json.Unmarshal([]byte(secondPage), &expected))
+		require.Len(t, expected.Models, 1)
+		require.NotNil(t, expected.Models[0].SupportedGenerationMethods)
+		require.Empty(t, expected.Models[0].SupportedGenerationMethods)
+
+		var catalog gemini.ModelsListResponse
+		require.NoError(t, json.Unmarshal(fetchTwoPages(t, 492, secondPage), &catalog))
+		require.Len(t, catalog.Models, 2)
+		require.Equal(t, expected.Models[0], catalog.Models[1])
+	})
+
+	t.Run("known_field_clear_and_null_parity_with_merged_extensions", func(t *testing.T) {
+		const secondPage = `{"models":[{"name":"models/gemini-target","DisplayName":"Old","description":"Keep","supportedGenerationMethods":["generateContent"],"x-early":"preserved","x-override":"old"}],"Models":[{"displayName":"","description":null,"supportedGenerationMethods":null,"x-override":"new","x-late":123}]}`
+		var expected gemini.ModelsListResponse
+		require.NoError(t, json.Unmarshal([]byte(secondPage), &expected))
+		require.Len(t, expected.Models, 1)
+		require.Equal(t, "", expected.Models[0].DisplayName)
+		require.Equal(t, "Keep", expected.Models[0].Description)
+		require.Nil(t, expected.Models[0].SupportedGenerationMethods)
+
+		body := fetchTwoPages(t, 493, secondPage)
+
+		var typedCatalog gemini.ModelsListResponse
+		require.NoError(t, json.Unmarshal(body, &typedCatalog))
+		require.Len(t, typedCatalog.Models, 2)
+		require.Equal(t, expected.Models[0], typedCatalog.Models[1])
+
+		var rawCatalog struct {
+			Models []map[string]json.RawMessage `json:"models"`
+		}
+		require.NoError(t, json.Unmarshal(body, &rawCatalog))
+		require.Len(t, rawCatalog.Models, 2)
+		require.NotContains(t, rawCatalog.Models[1], "DisplayName")
+		require.NotContains(t, rawCatalog.Models[1], "displayName")
+		require.NotContains(t, rawCatalog.Models[1], "supportedGenerationMethods")
+		require.JSONEq(t, `"Keep"`, string(rawCatalog.Models[1]["description"]))
+		require.JSONEq(t, `"preserved"`, string(rawCatalog.Models[1]["x-early"]))
+		require.JSONEq(t, `"new"`, string(rawCatalog.Models[1]["x-override"]))
+		require.JSONEq(t, `123`, string(rawCatalog.Models[1]["x-late"]))
+	})
+}
