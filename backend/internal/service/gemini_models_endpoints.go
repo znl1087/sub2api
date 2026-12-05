@@ -154,6 +154,11 @@ func parseGeminiModelsAdmissionPage(body []byte) (geminiModelsAdmissionPage, err
 		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list JSON")
 	}
 
+	var catalog gemini.ModelsListResponse
+	if err := json.Unmarshal(body, &catalog); err != nil {
+		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list payload")
+	}
+
 	var page geminiModelsAdmissionPage
 	if rawModels, exists := envelope["models"]; exists {
 		if bytes.Equal(bytes.TrimSpace(rawModels), []byte("null")) {
@@ -165,12 +170,18 @@ func parseGeminiModelsAdmissionPage(body []byte) (geminiModelsAdmissionPage, err
 		page.hasModels = true
 	}
 
+	for _, model := range catalog.Models {
+		if strings.TrimPrefix(strings.TrimSpace(model.Name), "models/") == "" {
+			return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model name")
+		}
+	}
+
 	if rawNextToken, exists := envelope["nextPageToken"]; exists && !bytes.Equal(bytes.TrimSpace(rawNextToken), []byte("null")) {
 		var nextToken string
 		if err := json.Unmarshal(rawNextToken, &nextToken); err != nil {
 			return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list nextPageToken")
 		}
-		if strings.TrimSpace(nextToken) != "" {
+		if nextToken != "" {
 			page.nextPageToken = nextToken
 		}
 	}
@@ -180,19 +191,18 @@ func parseGeminiModelsAdmissionPage(body []byte) (geminiModelsAdmissionPage, err
 
 func appendUniqueGeminiModelRaw(dst []json.RawMessage, seen map[string]struct{}, items []json.RawMessage) ([]json.RawMessage, error) {
 	for _, raw := range items {
-		var model struct {
-			Name string `json:"name"`
-		}
+		var model gemini.Model
 		if err := json.Unmarshal(raw, &model); err != nil {
 			return nil, errors.New("invalid Gemini model entry")
 		}
 		key := strings.TrimPrefix(strings.TrimSpace(model.Name), "models/")
-		if key != "" {
-			if _, exists := seen[key]; exists {
-				continue
-			}
-			seen[key] = struct{}{}
+		if key == "" {
+			return nil, errors.New("invalid Gemini model name")
 		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
 		dst = append(dst, raw)
 	}
 	return dst, nil
@@ -224,17 +234,20 @@ func (s *GeminiMessagesCompatService) fetchListModelsForAdmission(ctx context.Co
 
 	page, err := parseGeminiModelsAdmissionPage(first.Body)
 	if err != nil {
-		return first, false, nil
+		return nil, false, fmt.Errorf("upstream Gemini model list page 1 invalid: %w", err)
 	}
 	if page.nextPageToken == "" {
-		return first, page.hasModels, nil
+		if !page.hasModels {
+			return nil, false, errors.New("upstream Gemini model list missing models field")
+		}
+		return first, true, nil
 	}
 
 	models := make([]json.RawMessage, 0, len(page.models))
 	seenModels := make(map[string]struct{}, len(page.models))
 	models, err = appendUniqueGeminiModelRaw(models, seenModels, page.models)
 	if err != nil {
-		return first, false, nil
+		return nil, false, fmt.Errorf("upstream Gemini model list page 1 invalid model entry: %w", err)
 	}
 
 	seenPageTokens := make(map[string]struct{}, geminiModelsAdmissionMaxPages)
@@ -242,9 +255,6 @@ func (s *GeminiMessagesCompatService) fetchListModelsForAdmission(ctx context.Co
 	complete := false
 
 	for fetchedPages := 1; fetchedPages < geminiModelsAdmissionMaxPages; fetchedPages++ {
-		if _, repeated := seenPageTokens[nextToken]; repeated {
-			break
-		}
 		seenPageTokens[nextToken] = struct{}{}
 
 		res, err := s.ForwardListModelsWithQuery(ctx, account, GeminiListModelsQuery{PageToken: nextToken})
@@ -271,13 +281,14 @@ func (s *GeminiMessagesCompatService) fetchListModelsForAdmission(ctx context.Co
 			complete = true
 			break
 		}
+		if _, repeated := seenPageTokens[nextPage.nextPageToken]; repeated {
+			return nil, false, errors.New("upstream Gemini model list returned cyclic nextPageToken")
+		}
 		nextToken = nextPage.nextPageToken
 	}
 
 	if !complete {
-		if _, repeated := seenPageTokens[nextToken]; !repeated {
-			return nil, false, fmt.Errorf("upstream Gemini model list exceeded %d pages", geminiModelsAdmissionMaxPages)
-		}
+		return nil, false, fmt.Errorf("upstream Gemini model list exceeded %d pages", geminiModelsAdmissionMaxPages)
 	}
 
 	aggregated, err := geminiModelsJSONResult(http.StatusOK, struct {
@@ -286,7 +297,7 @@ func (s *GeminiMessagesCompatService) fetchListModelsForAdmission(ctx context.Co
 	if err != nil {
 		return nil, false, err
 	}
-	return aggregated, complete, nil
+	return aggregated, true, nil
 }
 
 // GeminiModelCatalogScopeInsufficient detects OAuth accounts whose access
@@ -695,7 +706,10 @@ func (s *GeminiMessagesCompatService) doGeminiModelsGET(req *http.Request, accou
 	defer func() { _ = resp.Body.Close() }()
 
 	bodyLimit := resolveModelsListReadLimit(s.cfg)
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read upstream model list response: %w", err)
+	}
 	if int64(len(body)) > bodyLimit {
 		return nil, fmt.Errorf("upstream model list response exceeds %d bytes", bodyLimit)
 	}

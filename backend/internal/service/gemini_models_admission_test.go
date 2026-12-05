@@ -56,6 +56,24 @@ func newGeminiAdmissionJSONResponse(status int, body string) *http.Response {
 	}
 }
 
+type geminiAdmissionInterruptedReader struct {
+	*strings.Reader
+	err error
+}
+
+func (r geminiAdmissionInterruptedReader) Read(b []byte) (int, error) {
+	n, _ := r.Reader.Read(b)
+	return n, r.err
+}
+
+func newGeminiAdmissionInterruptedResponse(status int, prefix string, readErr error) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(geminiAdmissionInterruptedReader{Reader: strings.NewReader(prefix), err: readErr}),
+	}
+}
+
 func newGeminiAdmissionTestAccount(id int64, apiKey string) *Account {
 	return &Account{
 		ID:          id,
@@ -173,8 +191,8 @@ func TestForwardListModelsForAdmission_Page1ErrorAndScopeFallbackPreserved(t *te
 	})
 }
 
-func TestForwardListModelsForAdmission_RepeatedPageTokenCycleTerminatesCleanly(t *testing.T) {
-	t.Run("self-looping token stops after visiting cycle once and does not cache", func(t *testing.T) {
+func TestForwardListModelsForAdmission_RepeatedPageTokenCycleFailsClosedWithoutCaching(t *testing.T) {
+	t.Run("self-looping token fails closed after visiting cycle once and does not cache", func(t *testing.T) {
 		var mu sync.Mutex
 		fixed := false
 		upstream := &geminiAdmissionTestUpstream{
@@ -199,28 +217,28 @@ func TestForwardListModelsForAdmission_RepeatedPageTokenCycleTerminatesCleanly(t
 		account := newGeminiAdmissionTestAccount(105, "api-key-cycle-self")
 
 		res, err := svc.ForwardListModelsForAdmission(context.Background(), account)
-		require.NoError(t, err)
-		require.Equal(t, http.StatusOK, res.StatusCode)
-		require.NotContains(t, string(res.Body), "nextPageToken")
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.Contains(t, err.Error(), "cyclic")
 		require.Equal(t, []string{"", "loop"}, upstream.pageTokens())
 
-		var parsed gemini.ModelsListResponse
-		require.NoError(t, json.Unmarshal(res.Body, &parsed))
-		require.Len(t, parsed.Models, 2)
-		require.Equal(t, "models/gemini-1", parsed.Models[0].Name)
-		require.Equal(t, "models/gemini-2", parsed.Models[1].Name)
-
-		// Because pagination terminated due to a cycle, the cache must not be poisoned.
+		// Because pagination failed closed on a cycle, the cache must not be poisoned.
 		mu.Lock()
 		fixed = true
 		mu.Unlock()
 		recovered, err := svc.ForwardListModelsForAdmission(context.Background(), account)
 		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, recovered.StatusCode)
 		require.Contains(t, string(recovered.Body), "models/gemini-recovered")
+		require.Equal(t, 4, upstream.requestCount())
+
+		cached, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, string(recovered.Body), string(cached.Body))
 		require.Equal(t, 4, upstream.requestCount())
 	})
 
-	t.Run("multi-step token cycle terminates cleanly", func(t *testing.T) {
+	t.Run("multi-step token cycle fails closed after visiting cycle once", func(t *testing.T) {
 		upstream := &geminiAdmissionTestUpstream{
 			handler: func(req *http.Request, _ int) (*http.Response, error) {
 				switch req.URL.Query().Get("pageToken") {
@@ -239,15 +257,31 @@ func TestForwardListModelsForAdmission_RepeatedPageTokenCycleTerminatesCleanly(t
 		account := newGeminiAdmissionTestAccount(106, "api-key-cycle-multi")
 
 		res, err := svc.ForwardListModelsForAdmission(context.Background(), account)
-		require.NoError(t, err)
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.Contains(t, err.Error(), "cyclic")
 		require.Equal(t, []string{"", "tok-a", "tok-b"}, upstream.pageTokens())
+	})
 
-		var parsed gemini.ModelsListResponse
-		require.NoError(t, json.Unmarshal(res.Body, &parsed))
-		require.Len(t, parsed.Models, 3)
-		require.Equal(t, "models/gemini-a", parsed.Models[0].Name)
-		require.Equal(t, "models/gemini-b", parsed.Models[1].Name)
-		require.Equal(t, "models/gemini-c", parsed.Models[2].Name)
+	t.Run("cycle on max page boundary reports cyclic error without caching", func(t *testing.T) {
+		upstream := &geminiAdmissionTestUpstream{
+			handler: func(_ *http.Request, callIndex int) (*http.Response, error) {
+				if callIndex < geminiModelsAdmissionMaxPages {
+					return newGeminiAdmissionJSONResponse(http.StatusOK,
+						fmt.Sprintf(`{"models":[{"name":"models/gemini-c-%d"}],"nextPageToken":"tok-%d"}`, callIndex, callIndex+1)), nil
+				}
+				return newGeminiAdmissionJSONResponse(http.StatusOK,
+					fmt.Sprintf(`{"models":[{"name":"models/gemini-c-%d"}],"nextPageToken":"tok-%d"}`, callIndex, callIndex)), nil
+			},
+		}
+		svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+		account := newGeminiAdmissionTestAccount(109, "api-key-cycle-cap")
+
+		res, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.Contains(t, err.Error(), "cyclic")
+		require.Equal(t, geminiModelsAdmissionMaxPages, upstream.requestCount())
 	})
 }
 
@@ -374,8 +408,43 @@ func TestForwardListModelsForAdmission_SubsequentPageFailureDoesNotPoisonCache(t
 			},
 		},
 		{
+			name:      "page 2 returns malformed displayName field",
+			page1Body: `{"models":[{"name":"models/gemini-page-1"}],"nextPageToken":"page-two"}`,
+			page2Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-page-2","displayName":42}]}`), nil
+			},
+		},
+		{
+			name:      "page 2 returns malformed supportedGenerationMethods field",
+			page1Body: `{"models":[{"name":"models/gemini-page-1"}],"nextPageToken":"page-two"}`,
+			page2Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-page-2","supportedGenerationMethods":true}]}`), nil
+			},
+		},
+		{
+			name:      "page 2 returns empty model name",
+			page1Body: `{"models":[{"name":"models/gemini-page-1"}],"nextPageToken":"page-two"}`,
+			page2Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/"}]}`), nil
+			},
+		},
+		{
+			name:      "page 2 returns interrupted body with io.ErrUnexpectedEOF",
+			page1Body: `{"models":[{"name":"models/gemini-page-1"}],"nextPageToken":"page-two"}`,
+			page2Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionInterruptedResponse(http.StatusOK, `{}`, io.ErrUnexpectedEOF), nil
+			},
+		},
+		{
 			name:      "page 1 returns unsafe nextPageToken",
 			page1Body: `{"models":[{"name":"models/gemini-page-1"}],"nextPageToken":"bad\ntoken"}`,
+			page2Resp: func() (*http.Response, error) {
+				return nil, errors.New("should not be called")
+			},
+		},
+		{
+			name:      "page 1 returns control whitespace nextPageToken",
+			page1Body: `{"models":[{"name":"models/gemini-page-1"}],"nextPageToken":"\t"}`,
 			page2Resp: func() (*http.Response, error) {
 				return nil, errors.New("should not be called")
 			},
@@ -453,5 +522,164 @@ func TestForwardListModelsForAdmission_EmptyFinalPageProto3(t *testing.T) {
 	// Complete catalog is cached.
 	_, err = svc.ForwardListModelsForAdmission(context.Background(), account)
 	require.NoError(t, err)
+	require.Equal(t, 2, upstream.requestCount())
+}
+
+func TestForwardListModelsForAdmission_MalformedPage1FailsClosedWithoutCaching(t *testing.T) {
+	cases := []struct {
+		name      string
+		page1Resp func() (*http.Response, error)
+		wantErrIs error
+	}{
+		{
+			name: "single page numeric displayName",
+			page1Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-1","displayName":42}]}`), nil
+			},
+		},
+		{
+			name: "single page boolean supportedGenerationMethods",
+			page1Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-1","supportedGenerationMethods":true}]}`), nil
+			},
+		},
+		{
+			name: "single page empty model name",
+			page1Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/"}]}`), nil
+			},
+		},
+		{
+			name: "single page missing models field",
+			page1Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{}`), nil
+			},
+		},
+		{
+			name: "multi-page malformed page 1 fails before fetching page 2",
+			page1Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-1","displayName":42}],"nextPageToken":"page-two"}`), nil
+			},
+		},
+		{
+			name: "page 1 interrupted body read",
+			page1Resp: func() (*http.Response, error) {
+				return newGeminiAdmissionInterruptedResponse(http.StatusOK, `{"models":[{"name":"models/gemini-1"}]}`, io.ErrUnexpectedEOF), nil
+			},
+			wantErrIs: io.ErrUnexpectedEOF,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			healthy := false
+			upstream := &geminiAdmissionTestUpstream{
+				handler: func(req *http.Request, _ int) (*http.Response, error) {
+					mu.Lock()
+					isHealthy := healthy
+					mu.Unlock()
+					if isHealthy {
+						return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-recovered"}]}`), nil
+					}
+					require.Empty(t, req.URL.Query().Get("pageToken"))
+					return tc.page1Resp()
+				},
+			}
+			svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+			account := newGeminiAdmissionTestAccount(int64(400+i), fmt.Sprintf("api-key-bad-p1-%d", i))
+
+			res, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+			require.Error(t, err)
+			require.Nil(t, res)
+			if tc.wantErrIs != nil {
+				require.ErrorIs(t, err, tc.wantErrIs)
+			}
+			require.Equal(t, 1, upstream.requestCount())
+
+			mu.Lock()
+			healthy = true
+			mu.Unlock()
+
+			recovered, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, recovered.StatusCode)
+			require.Contains(t, string(recovered.Body), "models/gemini-recovered")
+			require.Equal(t, 2, upstream.requestCount())
+
+			cached, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+			require.NoError(t, err)
+			require.Equal(t, string(recovered.Body), string(cached.Body))
+			require.Equal(t, 2, upstream.requestCount())
+		})
+	}
+}
+
+func TestForwardListModelsForAdmission_InterruptedPage2BodyPropagatesErrorAndRefetches(t *testing.T) {
+	var mu sync.Mutex
+	recovered := false
+	upstream := &geminiAdmissionTestUpstream{
+		handler: func(req *http.Request, _ int) (*http.Response, error) {
+			if req.URL.Query().Get("pageToken") == "" {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-a"}],"nextPageToken":"later"}`), nil
+			}
+			mu.Lock()
+			isRecovered := recovered
+			mu.Unlock()
+			if isRecovered {
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-b"}]}`), nil
+			}
+			return newGeminiAdmissionInterruptedResponse(http.StatusOK, `{}`, io.ErrUnexpectedEOF), nil
+		},
+	}
+	svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+	account := newGeminiAdmissionTestAccount(450, "api-key-eof-p2")
+
+	partial, firstErr := svc.ForwardListModelsForAdmission(context.Background(), account)
+	require.ErrorIs(t, firstErr, io.ErrUnexpectedEOF)
+	require.Nil(t, partial)
+	require.Equal(t, 2, upstream.requestCount())
+
+	mu.Lock()
+	recovered = true
+	mu.Unlock()
+
+	res, retryErr := svc.ForwardListModelsForAdmission(context.Background(), account)
+	require.NoError(t, retryErr)
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.JSONEq(t, `{"models":[{"name":"models/gemini-a"},{"name":"models/gemini-b"}]}`, string(res.Body))
+	require.Equal(t, 4, upstream.requestCount())
+
+	cached, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, string(res.Body), string(cached.Body))
+	require.Equal(t, 4, upstream.requestCount())
+}
+
+func TestForwardListModelsForAdmission_OpaqueSpacePageTokenFollowedAndCached(t *testing.T) {
+	upstream := &geminiAdmissionTestUpstream{
+		handler: func(req *http.Request, _ int) (*http.Response, error) {
+			switch req.URL.Query().Get("pageToken") {
+			case "":
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-a"}],"nextPageToken":" "}`), nil
+			case " ":
+				return newGeminiAdmissionJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-target"}]}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected pageToken %q", req.URL.Query().Get("pageToken"))
+			}
+		},
+	}
+	svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+	account := newGeminiAdmissionTestAccount(460, "api-key-space-token")
+
+	first, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, first.StatusCode)
+	require.JSONEq(t, `{"models":[{"name":"models/gemini-a"},{"name":"models/gemini-target"}]}`, string(first.Body))
+	require.Equal(t, []string{"", " "}, upstream.pageTokens())
+
+	second, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, string(first.Body), string(second.Body))
 	require.Equal(t, 2, upstream.requestCount())
 }
