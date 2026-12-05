@@ -99,6 +99,15 @@ func (h *GatewayHandler) resolveNativeGeminiModelCatalog(c *gin.Context, forAdmi
 		return nil, nil, http.StatusServiceUnavailable, errors.New("unable to list Gemini models")
 	}
 
+	var listQuery service.GeminiListModelsQuery
+	if !forAdmission {
+		var err error
+		listQuery, err = service.ParseGeminiListModelsQuery(c.Query("pageSize"), c.Query("pageToken"))
+		if err != nil {
+			return nil, nil, http.StatusBadRequest, err
+		}
+	}
+
 	// 分组级模型白名单开启时过滤 models[].name（名字形如 models/xxx）。
 	filterGeminiModels := func(models []gemini.Model) []gemini.Model {
 		if apiKey.Group == nil || !apiKey.Group.ModelAllowlistEnabled() {
@@ -154,24 +163,26 @@ func (h *GatewayHandler) resolveNativeGeminiModelCatalog(c *gin.Context, forAdmi
 		return nil, nil, http.StatusServiceUnavailable, fmt.Errorf("no available Gemini accounts: %w", err)
 	}
 
-	fetch := h.geminiCompatService.ForwardListModels
+	var res *service.UpstreamHTTPResult
 	if forAdmission {
-		fetch = h.geminiCompatService.ForwardListModelsForAdmission
+		res, err = h.geminiCompatService.ForwardListModelsForAdmission(c.Request.Context(), account)
+	} else {
+		res, err = h.geminiCompatService.ForwardListModelsWithQuery(c.Request.Context(), account, listQuery)
 	}
-	res, err := fetch(c.Request.Context(), account)
 	if err != nil {
 		return nil, nil, http.StatusBadGateway, err
 	}
 	if shouldFallbackGeminiModels(res) {
 		return &gemini.ModelsListResponse{Models: filterGeminiModels(mergeGeminiModelLists(gemini.DefaultModels(), agModels))}, nil, http.StatusOK, nil
 	}
-	if res.StatusCode == http.StatusOK && len(agModels) > 0 {
+	// 仅在首页附加混合分组内的 Antigravity 模型，避免后续分页重复追加。
+	if res.StatusCode == http.StatusOK && len(agModels) > 0 && listQuery.PageToken == "" {
 		if merged, ok := appendUpstreamGeminiModels(res.Body, agModels); ok {
 			res.Body = merged
 		}
 	}
 
-	if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
+	if res.StatusCode == http.StatusOK && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
 		if filtered, dropped, ok := filterUpstreamGeminiModelsBody(res.Body, apiKey.Group.ModelAllowlist); ok && dropped {
 			// 只在确有条目被过滤时替换响应体；全命中或解析失败时保持原始响应，
 			// 统一经 writeUpstreamResponse 写出（保留全部上游响应头）。
@@ -687,6 +698,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), googleSecurityAuditError) {
+			return
+		}
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// 检测账号切换：如果粘性会话绑定的账号与当前选择的账号不同，清除 thoughtSignature
