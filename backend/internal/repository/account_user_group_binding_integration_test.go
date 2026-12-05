@@ -21,7 +21,7 @@ func TestAdminAccountManagedUserBinding(t *testing.T) {
 	groups := NewAdminGroupRepository(client, integrationDB)
 	admin := service.NewAdminService(&config.Config{}, users, groups, accounts,
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, client,
-		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	first := mustCreateUser(t, client, &service.User{})
 	second := mustCreateUser(t, client, &service.User{})
 	stranger := mustCreateUser(t, client, &service.User{})

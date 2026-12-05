@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -387,5 +388,164 @@ func TestGeminiV1BetaListModels_PaginationQueryForwarding(t *testing.T) {
 		h.GeminiV1BetaListModels(c)
 		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 		require.JSONEq(t, upstream.body, rec.Body.String())
+	})
+}
+
+type geminiPagedAdmissionUpstream struct {
+	service.HTTPUpstream
+	mu         sync.Mutex
+	calls      int
+	failPage2  bool
+	page2Error int
+}
+
+func (u *geminiPagedAdmissionUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	u.mu.Lock()
+	u.calls++
+	failPage2 := u.failPage2
+	page2Err := u.page2Error
+	u.mu.Unlock()
+
+	if req.URL.Query().Get("pageToken") == "page-two" {
+		if failPage2 {
+			status := page2Err
+			if status == 0 {
+				status = http.StatusServiceUnavailable
+			}
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":503,"message":"unavailable"}}`)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"models":[{"name":"models/gemini-page-2"}]}`)),
+		}, nil
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"models":[{"name":"models/gemini-page-1"}],"nextPageToken":"page-two"}`)),
+	}, nil
+}
+
+func (u *geminiPagedAdmissionUpstream) callCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.calls
+}
+
+func TestGeminiV1BetaAdvertisedPagedModelsPassAdmission(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newRouter := func(upstream *geminiPagedAdmissionUpstream, allowlist service.GroupModelAllowlist) *gin.Engine {
+		groupID := int64(48)
+		account := service.Account{
+			ID:          1,
+			Platform:    service.PlatformGemini,
+			Type:        service.AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "fixture-key"},
+		}
+		repo := &geminiAllowlistAccountRepoStub{
+			gatewayModelsAccountRepoStub: gatewayModelsAccountRepoStub{
+				byGroup: map[int64][]service.Account{groupID: {account}},
+			},
+		}
+		h := &GatewayHandler{
+			geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{}),
+		}
+		key := &service.APIKey{
+			GroupID: &groupID,
+			Group: &service.Group{
+				ID:             groupID,
+				Platform:       service.PlatformGemini,
+				ModelAllowlist: allowlist,
+			},
+		}
+		r := gin.New()
+		r.Use(func(c *gin.Context) { c.Set(string(middleware.ContextKeyAPIKey), key) })
+		r.Use(middleware.GroupModelAllowlist(h.GroupModelCatalogIDs))
+		r.GET("/v1beta/models", h.GeminiV1BetaListModels)
+		r.POST("/v1beta/models/*modelAction", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		return r
+	}
+
+	request := func(r *gin.Engine, method, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		return w
+	}
+
+	t.Run("public listing preserves pagination while admission aggregates and caches all pages", func(t *testing.T) {
+		upstream := &geminiPagedAdmissionUpstream{}
+		r := newRouter(upstream, service.GroupModelAllowlist{
+			Enabled: true,
+			Models:  []string{"gemini-page-1", "gemini-page-2"},
+		})
+
+		first := request(r, http.MethodGet, "/v1beta/models")
+		require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+		require.Contains(t, first.Body.String(), "models/gemini-page-1")
+		require.Contains(t, first.Body.String(), `"nextPageToken":"page-two"`)
+		require.NotContains(t, first.Body.String(), "models/gemini-page-2")
+
+		second := request(r, http.MethodGet, "/v1beta/models?pageToken=page-two")
+		require.Equal(t, http.StatusOK, second.Code, second.Body.String())
+		require.Contains(t, second.Body.String(), "models/gemini-page-2")
+		require.NotContains(t, second.Body.String(), "nextPageToken")
+
+		callsBeforeAdmission := upstream.callCount()
+		require.Equal(t, 2, callsBeforeAdmission)
+
+		admitPage1 := request(r, http.MethodPost, "/v1beta/models/gemini-page-1:generateContent")
+		require.Equal(t, http.StatusNoContent, admitPage1.Code, admitPage1.Body.String())
+		require.Equal(t, callsBeforeAdmission+2, upstream.callCount())
+
+		// Second admission check hits the credential-scoped admission cache (0 additional upstream calls).
+		admitPage2 := request(r, http.MethodPost, "/v1beta/models/gemini-page-2:generateContent")
+		require.Equal(t, http.StatusNoContent, admitPage2.Code, admitPage2.Body.String())
+		require.Equal(t, callsBeforeAdmission+2, upstream.callCount())
+
+		unlisted := request(r, http.MethodPost, "/v1beta/models/gemini-unlisted:generateContent")
+		require.Equal(t, http.StatusNotFound, unlisted.Code, unlisted.Body.String())
+	})
+
+	t.Run("catalog admission without allowlist admits page 2 and rejects unlisted model with 404", func(t *testing.T) {
+		upstream := &geminiPagedAdmissionUpstream{}
+		r := newRouter(upstream, service.GroupModelAllowlist{})
+
+		admitPage2 := request(r, http.MethodPost, "/v1beta/models/gemini-page-2:generateContent")
+		require.Equal(t, http.StatusNoContent, admitPage2.Code, admitPage2.Body.String())
+
+		unlisted := request(r, http.MethodPost, "/v1beta/models/gemini-unlisted:generateContent")
+		require.Equal(t, http.StatusNotFound, unlisted.Code, unlisted.Body.String())
+		require.Equal(t, 2, upstream.callCount())
+	})
+
+	t.Run("page 2 upstream failure returns 503 without poisoning admission cache", func(t *testing.T) {
+		upstream := &geminiPagedAdmissionUpstream{failPage2: true, page2Error: http.StatusServiceUnavailable}
+		r := newRouter(upstream, service.GroupModelAllowlist{
+			Enabled: true,
+			Models:  []string{"gemini-page-1", "gemini-page-2"},
+		})
+
+		failed := request(r, http.MethodPost, "/v1beta/models/gemini-page-2:generateContent")
+		require.Equal(t, http.StatusServiceUnavailable, failed.Code, failed.Body.String())
+
+		// Recover page 2 and verify subsequent admission refetches and succeeds for both pages.
+		upstream.mu.Lock()
+		upstream.failPage2 = false
+		upstream.mu.Unlock()
+
+		admitPage2 := request(r, http.MethodPost, "/v1beta/models/gemini-page-2:generateContent")
+		require.Equal(t, http.StatusNoContent, admitPage2.Code, admitPage2.Body.String())
+
+		callsAfterRecovery := upstream.callCount()
+		admitPage1 := request(r, http.MethodPost, "/v1beta/models/gemini-page-1:generateContent")
+		require.Equal(t, http.StatusNoContent, admitPage1.Code, admitPage1.Body.String())
+		require.Equal(t, callsAfterRecovery, upstream.callCount())
 	})
 }
