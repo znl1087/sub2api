@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -8,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +35,7 @@ const (
 	geminiModelsAdmissionTTL        = 30 * time.Second
 	geminiModelsAdmissionMaxEntries = 64
 	geminiModelsAdmissionBodyLimit  = 1 << 20
+	geminiModelsAdmissionMaxPages   = 20
 )
 
 type geminiModelsAdmissionEntry struct {
@@ -82,8 +86,9 @@ func (c *geminiModelsAdmissionCache) set(key string, response *UpstreamHTTPResul
 	c.entries[key] = geminiModelsAdmissionEntry{response: response, expiresAt: time.Now().Add(geminiModelsAdmissionTTL)}
 }
 
-// ForwardListModelsForAdmission coalesces catalog reads for the same account
-// credentials. Group mappings and policy are applied outside the cache.
+// ForwardListModelsForAdmission coalesces complete catalog reads for the same
+// account credentials, following bounded upstream pagination for AI Studio
+// compatible accounts. Group mappings and policy are applied outside the cache.
 func (s *GeminiMessagesCompatService) ForwardListModelsForAdmission(ctx context.Context, account *Account) (*UpstreamHTTPResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -103,7 +108,8 @@ func (s *GeminiMessagesCompatService) ForwardListModelsForAdmission(ctx context.
 		account.Credentials["service_account_json"], account.Credentials["service_account"],
 	})
 	if err != nil {
-		return s.ForwardListModels(ctx, account)
+		res, _, fetchErr := s.fetchListModelsForAdmission(ctx, account)
+		return res, fetchErr
 	}
 	key := fmt.Sprintf("%x", sha256.Sum256(credentialKey))
 	cache := &s.modelsAdmissionCache
@@ -117,9 +123,8 @@ func (s *GeminiMessagesCompatService) ForwardListModelsForAdmission(ctx context.
 		}
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		result, err := s.ForwardListModels(fetchCtx, account)
-		if err == nil && result != nil && len(result.Body) <= geminiModelsAdmissionBodyLimit &&
-			(result.StatusCode == http.StatusOK || GeminiModelCatalogScopeInsufficient(result)) {
+		result, cacheable, err := s.fetchListModelsForAdmission(fetchCtx, account)
+		if err == nil && result != nil && cacheable && len(result.Body) <= geminiModelsAdmissionBodyLimit {
 			cache.set(key, result)
 		}
 		return result, err
@@ -137,6 +142,281 @@ func (s *GeminiMessagesCompatService) ForwardListModelsForAdmission(ctx context.
 	}
 }
 
+type geminiAdmissionModel struct {
+	typed     gemini.Model
+	raw       json.RawMessage
+	rawFields map[string]json.RawMessage
+	merged    bool
+}
+
+func isGeminiAdmissionKnownModelField(key string) bool {
+	return strings.EqualFold(key, "name") ||
+		strings.EqualFold(key, "displayName") ||
+		strings.EqualFold(key, "description") ||
+		strings.EqualFold(key, "supportedGenerationMethods")
+}
+
+func mergeGeminiAdmissionRawFields(dst *map[string]json.RawMessage, data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	if *dst == nil {
+		*dst = make(map[string]json.RawMessage, len(fields))
+	}
+	for k, v := range fields {
+		(*dst)[k] = append(json.RawMessage(nil), v...)
+	}
+	return nil
+}
+
+func (m *geminiAdmissionModel) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if err := json.Unmarshal(trimmed, &m.typed); err != nil {
+		return err
+	}
+	if m.raw == nil {
+		m.raw = append(json.RawMessage(nil), trimmed...)
+		return nil
+	}
+	if !m.merged {
+		if err := mergeGeminiAdmissionRawFields(&m.rawFields, m.raw); err != nil {
+			return err
+		}
+		m.merged = true
+	}
+	return mergeGeminiAdmissionRawFields(&m.rawFields, trimmed)
+}
+
+func marshalJSONNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func (m geminiAdmissionModel) MarshalJSON() ([]byte, error) {
+	if !m.merged {
+		if raw := bytes.TrimSpace(m.raw); len(raw) > 0 {
+			return raw, nil
+		}
+		return marshalJSONNoEscapeHTML(m.typed)
+	}
+
+	out := make(map[string]any, len(m.rawFields)+4)
+	for k, v := range m.rawFields {
+		if isGeminiAdmissionKnownModelField(k) {
+			continue
+		}
+		out[k] = v
+	}
+
+	out["name"] = m.typed.Name
+	if m.typed.DisplayName != "" {
+		out["displayName"] = m.typed.DisplayName
+	}
+	if m.typed.Description != "" {
+		out["description"] = m.typed.Description
+	}
+	if m.typed.SupportedGenerationMethods != nil {
+		out["supportedGenerationMethods"] = m.typed.SupportedGenerationMethods
+	}
+	return marshalJSONNoEscapeHTML(out)
+}
+
+func marshalAggregatedGeminiAdmissionModels(models []geminiAdmissionModel) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteString(`{"models":[`)
+	for i, model := range models {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		if !model.merged {
+			if raw := bytes.TrimSpace(model.raw); len(raw) > 0 {
+				buf.Write(raw)
+				continue
+			}
+		}
+		entry, err := model.MarshalJSON()
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(entry)
+	}
+	buf.WriteString(`]}`)
+	return buf.Bytes(), nil
+}
+
+type geminiAdmissionModelList struct {
+	items   []geminiAdmissionModel
+	present bool
+	isNull  bool
+}
+
+func (l *geminiAdmissionModelList) UnmarshalJSON(data []byte) error {
+	l.present = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		l.items = nil
+		l.isNull = true
+		return nil
+	}
+	l.isNull = false
+	return json.Unmarshal(data, &l.items)
+}
+
+type geminiModelsAdmissionPage struct {
+	models        []geminiAdmissionModel
+	hasModels     bool
+	nextPageToken string
+}
+
+func normalizeGeminiAdmissionModelName(name string) string {
+	return strings.TrimPrefix(strings.TrimSpace(name), "models/")
+}
+
+func parseGeminiModelsAdmissionPage(body []byte) (geminiModelsAdmissionPage, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list JSON")
+	}
+
+	var envelope struct {
+		Models        geminiAdmissionModelList `json:"models"`
+		NextPageToken *string                  `json:"nextPageToken"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list payload")
+	}
+	if envelope.Models.isNull {
+		return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model list models field")
+	}
+
+	for _, model := range envelope.Models.items {
+		if normalizeGeminiAdmissionModelName(model.typed.Name) == "" {
+			return geminiModelsAdmissionPage{}, errors.New("invalid Gemini model name")
+		}
+	}
+
+	var nextPageToken string
+	if envelope.NextPageToken != nil {
+		nextPageToken = *envelope.NextPageToken
+	}
+
+	return geminiModelsAdmissionPage{
+		models:        envelope.Models.items,
+		hasModels:     envelope.Models.present,
+		nextPageToken: nextPageToken,
+	}, nil
+}
+
+func appendUniqueGeminiAdmissionModels(dst []geminiAdmissionModel, seen map[string]struct{}, items []geminiAdmissionModel) []geminiAdmissionModel {
+	for _, model := range items {
+		key := normalizeGeminiAdmissionModelName(model.typed.Name)
+		if key == "" {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		dst = append(dst, model)
+	}
+	return dst
+}
+
+// fetchListModelsForAdmission fetches the complete credential-scoped catalog for
+// model admission. Single-page responses are returned untouched without extra
+// upstream calls; multi-page AI Studio responses are merged with deduplication,
+// cycle detection, and a bounded page cap. Partial failures and truncated
+// results fail closed and never poison the admission cache.
+func (s *GeminiMessagesCompatService) fetchListModelsForAdmission(ctx context.Context, account *Account) (*UpstreamHTTPResult, bool, error) {
+	// Vertex accounts already aggregate all pages (or return the built-in list) in ForwardListModels.
+	if account.IsVertexServiceAccount() {
+		res, err := s.ForwardListModels(ctx, account)
+		if err != nil || res == nil {
+			return res, false, err
+		}
+		cacheable := res.StatusCode == http.StatusOK || GeminiModelCatalogScopeInsufficient(res)
+		return res, cacheable, nil
+	}
+
+	first, err := s.ForwardListModelsWithQuery(ctx, account, GeminiListModelsQuery{})
+	if err != nil || first == nil {
+		return first, false, err
+	}
+	if first.StatusCode != http.StatusOK {
+		return first, GeminiModelCatalogScopeInsufficient(first), nil
+	}
+
+	page, err := parseGeminiModelsAdmissionPage(first.Body)
+	if err != nil {
+		return nil, false, fmt.Errorf("upstream Gemini model list page 1 invalid: %w", err)
+	}
+	if page.nextPageToken == "" {
+		if !page.hasModels {
+			return nil, false, errors.New("upstream Gemini model list missing models field")
+		}
+		return first, true, nil
+	}
+
+	models := make([]geminiAdmissionModel, 0, len(page.models))
+	seenModels := make(map[string]struct{}, len(page.models))
+	models = appendUniqueGeminiAdmissionModels(models, seenModels, page.models)
+
+	seenPageTokens := make(map[string]struct{}, geminiModelsAdmissionMaxPages)
+	nextToken := page.nextPageToken
+	complete := false
+
+	for fetchedPages := 1; fetchedPages < geminiModelsAdmissionMaxPages; fetchedPages++ {
+		seenPageTokens[nextToken] = struct{}{}
+
+		res, err := s.ForwardListModelsWithQuery(ctx, account, GeminiListModelsQuery{PageToken: nextToken})
+		if err != nil {
+			return nil, false, err
+		}
+		if res == nil {
+			return nil, false, errors.New("upstream Gemini model list returned empty response")
+		}
+		if res.StatusCode != http.StatusOK {
+			return nil, false, fmt.Errorf("upstream Gemini model list page %d returned status %d", fetchedPages+1, res.StatusCode)
+		}
+
+		nextPage, err := parseGeminiModelsAdmissionPage(res.Body)
+		if err != nil {
+			return nil, false, fmt.Errorf("upstream Gemini model list page %d invalid JSON: %w", fetchedPages+1, err)
+		}
+		models = appendUniqueGeminiAdmissionModels(models, seenModels, nextPage.models)
+
+		if nextPage.nextPageToken == "" {
+			complete = true
+			break
+		}
+		if _, repeated := seenPageTokens[nextPage.nextPageToken]; repeated {
+			return nil, false, errors.New("upstream Gemini model list returned cyclic nextPageToken")
+		}
+		nextToken = nextPage.nextPageToken
+	}
+
+	if !complete {
+		return nil, false, fmt.Errorf("upstream Gemini model list exceeded %d pages", geminiModelsAdmissionMaxPages)
+	}
+
+	body, err := marshalAggregatedGeminiAdmissionModels(models)
+	if err != nil {
+		return nil, false, err
+	}
+	return geminiModelsRawJSONResult(http.StatusOK, body), true, nil
+}
+
 // GeminiModelCatalogScopeInsufficient detects OAuth accounts whose access
 // tokens cannot read the native model catalog but can still run inference.
 func GeminiModelCatalogScopeInsufficient(res *UpstreamHTTPResult) bool {
@@ -148,6 +428,68 @@ func GeminiModelCatalogScopeInsufficient(res *UpstreamHTTPResult) bool {
 	}
 	body := strings.ToLower(string(res.Body))
 	return strings.Contains(body, "insufficient authentication scopes") || strings.Contains(body, "access_token_scope_insufficient")
+}
+
+const maxGeminiListModelsPageTokenLen = 4096
+
+// GeminiListModelsQuery 表示 GET /v1beta/models 允许透传到 AI Studio 兼容上游的分页查询参数。
+// 仅白名单放行 pageSize 与 pageToken，避免把客户端鉴权用的 ?key= 或其他任意参数透传给上游。
+type GeminiListModelsQuery struct {
+	PageSize  int
+	PageToken string
+}
+
+// ParseGeminiListModelsQuery 校验并解析客户端传入的 pageSize 与 pageToken 查询参数。
+// pageSize 允许为空或非负整数（0 表示沿用上游默认值）；pageToken 作为不透明游标仅拒绝控制字符与超长输入。
+func ParseGeminiListModelsQuery(rawPageSize, rawPageToken string) (GeminiListModelsQuery, error) {
+	var q GeminiListModelsQuery
+	if rawPageSize != "" {
+		n, err := strconv.Atoi(rawPageSize)
+		if err != nil || n < 0 {
+			return GeminiListModelsQuery{}, errors.New("pageSize must be a non-negative integer")
+		}
+		q.PageSize = n
+	}
+	if rawPageToken != "" {
+		if !isSafeOpaquePageToken(rawPageToken) {
+			return GeminiListModelsQuery{}, errors.New("invalid pageToken")
+		}
+		q.PageToken = rawPageToken
+	}
+	return q, nil
+}
+
+func isSafeOpaquePageToken(token string) bool {
+	if len(token) > maxGeminiListModelsPageTokenLen {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		b := token[i]
+		if b < 0x20 || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func (q GeminiListModelsQuery) toURLValues() (url.Values, error) {
+	if q.PageSize < 0 {
+		return nil, errors.New("pageSize must be a non-negative integer")
+	}
+	if q.PageToken != "" && !isSafeOpaquePageToken(q.PageToken) {
+		return nil, errors.New("invalid pageToken")
+	}
+	if q.PageSize == 0 && q.PageToken == "" {
+		return nil, nil
+	}
+	values := url.Values{}
+	if q.PageSize > 0 {
+		values.Set("pageSize", strconv.Itoa(q.PageSize))
+	}
+	if q.PageToken != "" {
+		values.Set("pageToken", q.PageToken)
+	}
+	return values, nil
 }
 
 // DeclaredModelIDs 在分组内每个可调度 Gemini 账号都有生效的 model_mapping（含 Google One 的默认映射）时，
@@ -253,7 +595,7 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelsEndpoints(ctx contex
 	if selected == nil {
 		return nil, errors.New("no available Gemini accounts")
 	}
-	return s.hydrateSelectedAccount(ctx, selected)
+	return s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, selected)
 }
 
 // modelsEndpointAccountRank 返回账号在模型接口选号中的优先级，数值越小越优先，顺序见 SelectAccountForModelsEndpoints。
@@ -289,11 +631,21 @@ func modelsEndpointAccountRank(a *Account) int {
 // AI Studio 兼容账号原样返回上游响应；Vertex 服务账号读取 Google 发布方模型列表后转换格式，
 // 上游非 2xx 时原样返回该响应；Vertex API Key 账号返回内置列表。
 func (s *GeminiMessagesCompatService) ForwardListModels(ctx context.Context, account *Account) (*UpstreamHTTPResult, error) {
+	return s.ForwardListModelsWithQuery(ctx, account, GeminiListModelsQuery{})
+}
+
+// ForwardListModelsWithQuery 读取账号上游的模型列表，并将白名单分页查询参数（pageSize、pageToken）
+// 透传给 AI Studio 兼容上游；Vertex 账号仍返回聚合后的完整列表或内置列表。
+func (s *GeminiMessagesCompatService) ForwardListModelsWithQuery(ctx context.Context, account *Account, query GeminiListModelsQuery) (*UpstreamHTTPResult, error) {
 	if account == nil {
 		return nil, errors.New("account is nil")
 	}
 	if !account.IsVertexServiceAccount() {
-		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models")
+		queryValues, err := query.toURLValues()
+		if err != nil {
+			return nil, err
+		}
+		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models", queryValues)
 	}
 	if account.IsVertexAPIKey() {
 		return geminiModelsJSONResult(http.StatusOK, gemini.FallbackModelsList())
@@ -321,7 +673,7 @@ func (s *GeminiMessagesCompatService) ForwardGetModel(ctx context.Context, accou
 		return nil, errors.New("account is nil")
 	}
 	if !account.IsVertexServiceAccount() {
-		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models/"+model)
+		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models/"+model, nil)
 	}
 	if account.IsVertexAPIKey() {
 		return geminiModelsJSONResult(http.StatusOK, gemini.FallbackModel(model))
@@ -352,7 +704,8 @@ func (s *GeminiMessagesCompatService) ForwardGetModel(ctx context.Context, accou
 
 // forwardGeminiModelsGET 向 AI Studio 兼容上游转发模型接口的 GET 请求。
 // path 会被直接拼到上游 base URL 后面，因此按路径护栏逐片段校验，见 upstream_path_guard.go。
-func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context, account *Account, path string) (*UpstreamHTTPResult, error) {
+// query 仅接受白名单过滤后的查询参数，通过结构化 URL 合并写入，避免直接拼接原始查询串。
+func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context, account *Account, path string, query url.Values) (*UpstreamHTTPResult, error) {
 	sanitizedPath, ok := sanitizedUpstreamPathSuffix(path)
 	if !ok || sanitizedPath == "" {
 		return nil, errors.New("invalid path")
@@ -363,7 +716,10 @@ func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	fullURL := strings.TrimRight(normalizedBaseURL, "/") + sanitizedPath
+	fullURL, err := buildGeminiModelsEndpointURL(normalizedBaseURL, sanitizedPath, query)
+	if err != nil {
+		return nil, err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
@@ -391,6 +747,28 @@ func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context
 	}
 
 	return s.doGeminiModelsGET(req, account)
+}
+
+func buildGeminiModelsEndpointURL(normalizedBaseURL, sanitizedPath string, query url.Values) (string, error) {
+	u, err := url.Parse(normalizedBaseURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid base_url: %w", err)
+	}
+	u.Fragment = ""
+	u.ForceQuery = false
+	u.Path = strings.TrimRight(u.Path, "/") + sanitizedPath
+	u.RawPath = ""
+	if len(query) > 0 {
+		q := u.Query()
+		for k, vals := range query {
+			if len(vals) == 0 {
+				continue
+			}
+			q.Set(k, vals[0])
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
 }
 
 // listVertexGeminiModels 读取 Vertex 服务账号在指定区域可用的 Gemini 模型。
@@ -445,7 +823,10 @@ func (s *GeminiMessagesCompatService) doGeminiModelsGET(req *http.Request, accou
 	defer func() { _ = resp.Body.Close() }()
 
 	bodyLimit := resolveModelsListReadLimit(s.cfg)
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read upstream model list response: %w", err)
+	}
 	if int64(len(body)) > bodyLimit {
 		return nil, fmt.Errorf("upstream model list response exceeds %d bytes", bodyLimit)
 	}
@@ -467,9 +848,13 @@ func geminiModelsJSONResult(status int, payload any) (*UpstreamHTTPResult, error
 	if err != nil {
 		return nil, err
 	}
+	return geminiModelsRawJSONResult(status, body), nil
+}
+
+func geminiModelsRawJSONResult(status int, body []byte) *UpstreamHTTPResult {
 	return &UpstreamHTTPResult{
 		StatusCode: status,
 		Headers:    http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
 		Body:       body,
-	}, nil
+	}
 }

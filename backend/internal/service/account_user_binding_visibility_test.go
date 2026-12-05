@@ -67,7 +67,7 @@ func TestGatewayFinalSelectionChecksStalePublicSnapshotAgainstBinding(t *testing
 	svc := &GatewayService{accountRepo: repo, schedulerSnapshot: snapshot}
 
 	released := false
-	selection, err := svc.newSelectionResult(context.Background(), stale, true, func() { released = true }, nil)
+	selection, err := svc.newSelectionResult(context.Background(), nil, stale, true, func() { released = true }, nil)
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
 	require.Nil(t, selection)
 	require.Equal(t, stale.ID, repo.checked)
