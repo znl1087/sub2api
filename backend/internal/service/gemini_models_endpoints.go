@@ -194,15 +194,25 @@ func (m *geminiAdmissionModel) UnmarshalJSON(data []byte) error {
 	return mergeGeminiAdmissionRawFields(&m.rawFields, trimmed)
 }
 
-func (m geminiAdmissionModel) MarshalJSON() ([]byte, error) {
-	if !m.merged && len(m.raw) > 0 {
-		return m.raw, nil
+func marshalJSONNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
 	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func (m geminiAdmissionModel) MarshalJSON() ([]byte, error) {
 	if !m.merged {
-		return json.Marshal(m.typed)
+		if raw := bytes.TrimSpace(m.raw); len(raw) > 0 {
+			return raw, nil
+		}
+		return marshalJSONNoEscapeHTML(m.typed)
 	}
 
-	out := make(map[string]json.RawMessage, len(m.rawFields)+4)
+	out := make(map[string]any, len(m.rawFields)+4)
 	for k, v := range m.rawFields {
 		if isGeminiAdmissionKnownModelField(k) {
 			continue
@@ -210,34 +220,40 @@ func (m geminiAdmissionModel) MarshalJSON() ([]byte, error) {
 		out[k] = v
 	}
 
-	nameRaw, err := json.Marshal(m.typed.Name)
-	if err != nil {
-		return nil, err
-	}
-	out["name"] = nameRaw
-
+	out["name"] = m.typed.Name
 	if m.typed.DisplayName != "" {
-		displayNameRaw, err := json.Marshal(m.typed.DisplayName)
-		if err != nil {
-			return nil, err
-		}
-		out["displayName"] = displayNameRaw
+		out["displayName"] = m.typed.DisplayName
 	}
 	if m.typed.Description != "" {
-		descriptionRaw, err := json.Marshal(m.typed.Description)
-		if err != nil {
-			return nil, err
-		}
-		out["description"] = descriptionRaw
+		out["description"] = m.typed.Description
 	}
 	if m.typed.SupportedGenerationMethods != nil {
-		methodsRaw, err := json.Marshal(m.typed.SupportedGenerationMethods)
+		out["supportedGenerationMethods"] = m.typed.SupportedGenerationMethods
+	}
+	return marshalJSONNoEscapeHTML(out)
+}
+
+func marshalAggregatedGeminiAdmissionModels(models []geminiAdmissionModel) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteString(`{"models":[`)
+	for i, model := range models {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		if !model.merged {
+			if raw := bytes.TrimSpace(model.raw); len(raw) > 0 {
+				buf.Write(raw)
+				continue
+			}
+		}
+		entry, err := model.MarshalJSON()
 		if err != nil {
 			return nil, err
 		}
-		out["supportedGenerationMethods"] = methodsRaw
+		buf.Write(entry)
 	}
-	return json.Marshal(out)
+	buf.WriteString(`]}`)
+	return buf.Bytes(), nil
 }
 
 type geminiAdmissionModelList struct {
@@ -394,13 +410,11 @@ func (s *GeminiMessagesCompatService) fetchListModelsForAdmission(ctx context.Co
 		return nil, false, fmt.Errorf("upstream Gemini model list exceeded %d pages", geminiModelsAdmissionMaxPages)
 	}
 
-	aggregated, err := geminiModelsJSONResult(http.StatusOK, struct {
-		Models []geminiAdmissionModel `json:"models"`
-	}{Models: models})
+	body, err := marshalAggregatedGeminiAdmissionModels(models)
 	if err != nil {
 		return nil, false, err
 	}
-	return aggregated, true, nil
+	return geminiModelsRawJSONResult(http.StatusOK, body), true, nil
 }
 
 // GeminiModelCatalogScopeInsufficient detects OAuth accounts whose access
@@ -834,9 +848,13 @@ func geminiModelsJSONResult(status int, payload any) (*UpstreamHTTPResult, error
 	if err != nil {
 		return nil, err
 	}
+	return geminiModelsRawJSONResult(status, body), nil
+}
+
+func geminiModelsRawJSONResult(status int, body []byte) *UpstreamHTTPResult {
 	return &UpstreamHTTPResult{
 		StatusCode: status,
 		Headers:    http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
 		Body:       body,
-	}, nil
+	}
 }

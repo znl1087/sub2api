@@ -813,7 +813,8 @@ func TestForwardListModelsForAdmission_CaseFoldedModelsEnvelope(t *testing.T) {
 		first, err := svc.ForwardListModelsForAdmission(context.Background(), account)
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, first.StatusCode)
-		require.JSONEq(t, `{"models":[]}`, string(first.Body))
+		require.Equal(t, `{"models":[]}`, string(first.Body))
+		require.Equal(t, "application/json; charset=utf-8", first.Headers.Get("Content-Type"))
 		require.Equal(t, []string{"", "tok-2"}, upstream.pageTokens())
 
 		var parsed gemini.ModelsListResponse
@@ -1004,5 +1005,96 @@ func TestForwardListModelsForAdmission_RepeatedModelMetadataFidelity(t *testing.
 		require.JSONEq(t, `"preserved"`, string(rawCatalog.Models[1]["x-early"]))
 		require.JSONEq(t, `"new"`, string(rawCatalog.Models[1]["x-override"]))
 		require.JSONEq(t, `123`, string(rawCatalog.Models[1]["x-late"]))
+	})
+}
+
+func TestForwardListModelsForAdmission_PreservesUntouchedModelRawBytes(t *testing.T) {
+	const firstModel = `{
+		"name" : "models/gemini-first",
+		"x-label" : "<preview>&",
+		"x-numbers" : [1e2, -0]
+	}`
+	const lastModel = `{ "name": "models/gemini-last", "x-details": { "display" : "stable" } }`
+	const singlePage = `{ "models": [ ` + firstModel + ` ], "x-envelope": [] }`
+	const firstPage = `{"models":[` + firstModel + `],"nextPageToken":"second"}`
+	const secondPage = `{"models":[{"name":"models/gemini-merged","x-early":{"n":1}}],"Models":[{"displayName":"Merged","x-late":true},` + lastModel + `]}`
+
+	fetch := func(t *testing.T, accountID int64, pageOne, pageTwo string, wantCalls int) *UpstreamHTTPResult {
+		t.Helper()
+		upstream := &geminiAdmissionTestUpstream{
+			handler: func(req *http.Request, _ int) (*http.Response, error) {
+				switch token := req.URL.Query().Get("pageToken"); {
+				case token == "":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, pageOne), nil
+				case token == "second" && pageTwo != "":
+					return newGeminiAdmissionJSONResponse(http.StatusOK, pageTwo), nil
+				default:
+					return nil, fmt.Errorf("unexpected pageToken %q", token)
+				}
+			},
+		}
+		svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+		account := newGeminiAdmissionTestAccount(accountID, fmt.Sprintf("api-key-raw-bytes-%d", accountID))
+
+		first, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, first.StatusCode)
+
+		cached, err := svc.ForwardListModelsForAdmission(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, cached.StatusCode)
+		require.Equal(t, first.Body, cached.Body)
+		require.Equal(t, wantCalls, upstream.requestCount())
+		return first
+	}
+
+	t.Run("single_page_body", func(t *testing.T) {
+		res := fetch(t, 500, singlePage, "", 1)
+		require.Equal(t, singlePage, string(res.Body))
+	})
+
+	t.Run("single_decode_entries_in_aggregate", func(t *testing.T) {
+		res := fetch(t, 501, firstPage, secondPage, 2)
+		require.Equal(t, "application/json; charset=utf-8", res.Headers.Get("Content-Type"))
+
+		var catalog struct {
+			Models []json.RawMessage `json:"models"`
+		}
+		require.NoError(t, json.Unmarshal(res.Body, &catalog))
+		require.Len(t, catalog.Models, 3)
+
+		require.Equal(t, firstModel, string(catalog.Models[0]))
+		require.Equal(t, lastModel, string(catalog.Models[2]))
+
+		var merged map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(catalog.Models[1], &merged))
+		require.JSONEq(t, `"models/gemini-merged"`, string(merged["name"]))
+		require.JSONEq(t, `"Merged"`, string(merged["displayName"]))
+		require.JSONEq(t, `{"n":1}`, string(merged["x-early"]))
+		require.JSONEq(t, `true`, string(merged["x-late"]))
+	})
+
+	t.Run("merged_entry_preserves_unescaped_html_and_explicit_empty_methods", func(t *testing.T) {
+		const mergedPageTwo = `{"models":[{"name":"models/gemini-merged","supportedGenerationMethods":["generateContent"],"x-early":"<a>&"}],"Models":[{"displayName":"<Merged>&","supportedGenerationMethods":[],"x-late":"<b>&"},` + lastModel + `]}`
+		res := fetch(t, 502, firstPage, mergedPageTwo, 2)
+		require.Equal(t, "application/json; charset=utf-8", res.Headers.Get("Content-Type"))
+
+		var catalog struct {
+			Models []json.RawMessage `json:"models"`
+		}
+		require.NoError(t, json.Unmarshal(res.Body, &catalog))
+		require.Len(t, catalog.Models, 3)
+
+		require.Equal(t, firstModel, string(catalog.Models[0]))
+		require.Equal(t, lastModel, string(catalog.Models[2]))
+
+		mergedStr := string(catalog.Models[1])
+		require.Contains(t, mergedStr, `"displayName":"<Merged>&"`)
+		require.Contains(t, mergedStr, `"x-early":"<a>&"`)
+		require.Contains(t, mergedStr, `"x-late":"<b>&"`)
+		require.Contains(t, mergedStr, `"supportedGenerationMethods":[]`)
+		require.NotContains(t, mergedStr, `\u003c`)
+		require.NotContains(t, mergedStr, `\u003e`)
+		require.NotContains(t, mergedStr, `\u0026`)
 	})
 }
